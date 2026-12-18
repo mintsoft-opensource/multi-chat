@@ -1,0 +1,195 @@
+@import "tailwindcss";
+@plugin "@tailwindcss/typography";
+
+/*
+ * 원칙
+ * 1. 색은 에이전트의 것 — 크롬은 흑연색 무채. hue 는 에이전트(--agent)와 위험·경고에만 쓴다.
+ * 2. 앱 아이콘의 문법 = "흰 막대 + 끝의 에이전트 색 조각". 화면에서도 같은 문법만 쓴다
+ *    (이름 옆 색 조각, 질문 띠의 도착 막대, 응답 중 커서). 카드·패널·버튼 가장자리에 색 띠는 두지 않는다.
+ * 3. 답변 칸은 카드가 아니라 한 면을 가는 선으로 나눈 분할 창. 떠 있는 상자는 전송창 하나뿐이다.
+ * 4. 틀(chassis) = 사이드바 · 상단 바 · 전송창 받침. 답변 면(screen)을 왼쪽과 위에서 감싼다.
+ */
+@theme {
+  --font-sans: "Pretendard Variable", Pretendard, "Segoe UI Variable", "Segoe UI", "Malgun Gothic",
+    "Apple SD Gothic Neo", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", "D2Coding", Consolas, ui-monospace, monospace;
+
+  --color-chassis: #141518; /* 사이드바 · 상단 바 · 전송창 받침 */
+  --color-screen: #1b1c20; /* 답변이 놓이는 면 */
+  --color-raised: #24262b; /* 전송창 · hover · 입력 */
+  --color-raised-2: #2e3037; /* raised 의 hover · 선택 */
+  --color-overlay: #1f2024; /* 대화상자 · popover */
+  --color-line: #2a2c31; /* 칸을 나누는 선 */
+  --color-line-2: #3a3d44; /* 떠 있는 면의 외곽 */
+  --color-line-strong: #6b6f78; /* 입력 · 스위치 외곽 (3:1+) */
+  --color-fg: #edeef0;
+  --color-fg-2: #b9bcc3;
+  --color-fg-3: #989ca5; /* 메타 · placeholder 하한 (raised-2 위 4.7:1) */
+  --color-fg-4: #6a6e77; /* 비활성 전용 */
+  --color-danger: #ff6682;
+  --color-danger-fg: #ff9dad;
+  --color-warn: #e5b045;
+  --color-ok: #4cc38a; /* 설치 성공 · 저장됨에만 */
+
+  --animate-tip: tip-blink 1.06s steps(1, end) infinite;
+  @keyframes tip-blink {
+    50% {
+      opacity: 0.18;
+    }
+  }
+}
+
+:root {
+  color-scheme: dark;
+}
+
+html,
+body {
+  height: 100%;
+  background: var(--color-screen);
+  color: var(--color-fg);
+}
+
+body {
+  font-family: var(--font-sans);
+  font-size: 14px;
+  letter-spacing: -0.006em;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  overflow: hidden;
+}
+
+::selection {
+  background: rgb(237 238 240 / 0.24);
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-line-2) transparent;
+}
+
+/* base 레이어에 둬야 입력창처럼 자체 포커스 표시가 있는 곳에서 유틸리티(outline-none)로 끌 수 있다 */
+@layer base {
+  :focus-visible {
+    outline: 2px solid var(--color-fg);
+    outline-offset: 2px;
+  }
+}
+
+/* 응답 중인 칸의 커서 — 한 칸에 하나만 깜빡인다 */
+.tip-live {
+  animation: var(--animate-tip);
+}
+
+/* 오류 — 색만이 아니라 형태로도 구분 */
+.danger-hatch {
+  background-image: repeating-linear-gradient(45deg, var(--color-danger) 0 2px, transparent 2px 4px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-spin,
+  .tip-live,
+  .answer.streaming *::after {
+    animation: none !important;
+  }
+  * {
+    transition-duration: 0ms !important;
+  }
+}
+
+/* 응답 본문 */
+.answer {
+  --tw-prose-body: #d0d3d8; /* 순백 본문은 어두운 배경에서 번져 굵어 보인다 — 강조·제목만 fg */
+  --tw-prose-headings: var(--color-fg);
+  --tw-prose-bold: var(--color-fg);
+  --tw-prose-links: var(--color-fg);
+  --tw-prose-code: var(--color-fg);
+  --tw-prose-quotes: var(--color-fg-2);
+  --tw-prose-bullets: var(--color-fg-4);
+  --tw-prose-counters: var(--color-fg-3);
+  --tw-prose-hr: var(--color-line);
+  --tw-prose-th-borders: var(--color-line-2);
+  --tw-prose-td-borders: var(--color-line);
+  --tw-prose-pre-bg: var(--color-chassis);
+  --tw-prose-pre-code: var(--color-fg);
+  font-size: 14.5px;
+  line-height: 1.75;
+}
+.answer :where(h1, h2, h3, h4) {
+  font-weight: 650;
+  letter-spacing: -0.015em;
+}
+.answer :where(h1) {
+  font-size: 1.28em;
+}
+.answer :where(h2) {
+  font-size: 1.14em;
+}
+.answer :where(h3, h4) {
+  font-size: 1em;
+}
+.answer :where(a) {
+  text-decoration-color: var(--color-fg-3);
+  text-underline-offset: 3px;
+}
+.answer :where(code):not(:where(pre code)) {
+  background: var(--color-raised);
+  border-radius: 4px;
+  padding: 0.12em 0.36em;
+  font-weight: 500;
+  font-size: 12.5px;
+}
+.answer :where(code):not(:where(pre code))::before,
+.answer :where(code):not(:where(pre code))::after {
+  content: none;
+}
+.answer pre {
+  border-radius: 8px;
+  margin: 0;
+  padding: 12px 14px;
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+/* typography 의 code 축소 비율(0.857em)이 pre 안에서 한 번 더 걸려 12px 아래로 내려가지 않게 한다 */
+.answer pre code {
+  font-size: inherit;
+}
+/* 인용: 세로 막대 대신 한 단계 밝은 면으로 구분한다 */
+.answer :where(blockquote) {
+  border: 0;
+  border-radius: 8px;
+  background: var(--color-raised);
+  padding: 0.55em 1em;
+  font-style: normal;
+  font-weight: 400;
+  quotes: none;
+}
+.answer :where(blockquote p)::before,
+.answer :where(blockquote p)::after {
+  content: none;
+}
+.answer :where(blockquote) > :first-child {
+  margin-top: 0;
+}
+.answer :where(blockquote) > :last-child {
+  margin-bottom: 0;
+}
+.answer > :first-child {
+  margin-top: 0;
+}
+.answer > :last-child {
+  margin-bottom: 0;
+}
+/* 받는 중인 글 끝에 에이전트 색 커서 */
+.answer.streaming > :is(p, h1, h2, h3, h4):last-child::after,
+.answer.streaming > :is(ul, ol):last-child > li:last-child::after {
+  content: "";
+  display: inline-block;
+  width: 0.5em;
+  height: 1.05em;
+  margin-left: 0.22em;
+  vertical-align: -0.18em;
+  border-radius: 1.5px;
+  background: var(--agent, var(--color-fg));
+  animation: var(--animate-tip);
+}

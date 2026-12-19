@@ -1,12 +1,14 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Main window: core IPC, closing the window after saving chats, folder picker, and opening links in the system browser",
+  "description": "Main window: core IPC, closing the window after saving chats, folder/file pickers (the Markdown save dialog is opened by the backend), opening links in the system browser, checking/installing app updates and relaunching after an update",
   "windows": ["main"],
   "permissions": [
     "core:default",
     "core:window:allow-destroy",
     "dialog:allow-open",
-    "opener:default"
+    "opener:default",
+    "updater:default",
+    "process:allow-restart"
   ]
 }

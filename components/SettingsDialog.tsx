@@ -5,6 +5,8 @@ import clsx from "clsx";
 import {
   ArrowLeft,
   ChevronDown,
+  CircleCheck,
+  CircleX,
   Download,
   ExternalLink,
   FolderOpen,
@@ -31,15 +33,18 @@ import {
   type ParserKind,
 } from "@/lib/agents";
 import { detectAgents, openExternal, pickFile } from "@/lib/bridge";
+import { intlLocale, rich, t as tr, useT, type LanguagePref, type MessageKey } from "@/lib/i18n";
 import { splitDirsForFlag } from "@/lib/projects";
 import { isEnabled, useAgents, useApp, type SettingsTab } from "@/lib/store";
 import type { Permission } from "@/lib/tools";
+import { useUpdate } from "@/lib/update";
 import { SecretField } from "./SecretField";
 import { PERMISSIONS } from "./TopBar";
-import { AgentTip, Badge, Button, Dialog, IconButton, Segmented, Switch, fieldClass } from "./ui";
+import { AgentTip, AppMark, Badge, Button, Dialog, IconButton, Segmented, Switch, fieldClass } from "./ui";
 
 /** 명령 미리보기 등 한 단계 가라앉은 mono 블록. */
-const wellClass = "rounded-lg bg-chassis px-3 py-2 font-mono text-[12.5px] leading-5 whitespace-pre-wrap break-all text-fg-2";
+const wellClass =
+  "rounded-lg bg-chassis px-3 py-2 font-mono text-[12.5px] leading-5 whitespace-pre-wrap break-all text-fg-2";
 
 const quote = (a: string) => (/[\s"]/.test(a) || a === "" ? `"${a.replace(/"/g, '\\"')}"` : a);
 
@@ -49,7 +54,7 @@ function commandPreview(
   opts: { model?: string; extraArgs?: string; permission: Permission; addDirs?: string[]; env?: string[] },
 ) {
   const built = def.build({
-    prompt: "<질문>",
+    prompt: `<${tr("settings.phPrompt")}>`,
     sessionId: null,
     model: opts.model?.trim() || null,
     permission: opts.permission,
@@ -60,12 +65,14 @@ function commandPreview(
   return { line: [def.program, ...built.args].map(quote).join(" "), stdin: built.stdin != null };
 }
 
-/** 명령 미리보기 한 줄. 한글 자리표시(<질문> 등)는 mono 가 아니라 본문 서체로 보인다. */
+/** 명령 미리보기 한 줄. 자리표시(<질문>·<명령>)는 mono 가 아니라 본문 서체로 보인다. */
 function PreviewLine({ line }: { line: string }) {
+  const t = useT();
+  const marks = [`<${t("settings.phPrompt")}>`, `<${t("settings.phCommand")}>`];
   return (
     <>
-      {line.split(/(<[^<>\s]*[가-힣][^<>]*>)/).map((part, i) =>
-        /^<.*[가-힣].*>$/.test(part) ? (
+      {line.split(/(<[^<>\s]+>)/).map((part, i) =>
+        marks.includes(part) ? (
           <span key={i} className="font-sans text-[13px] text-fg-3">
             {part}
           </span>
@@ -80,7 +87,8 @@ function PreviewLine({ line }: { line: string }) {
 /** 권한 단계별로 추가되는 플래그: 읽기 전용 대비 앞뒤 공통 부분을 걷어낸 가운데. */
 function permissionFlags(def: AgentDef, p: Permission): string {
   const mk = (perm: Permission) =>
-    def.build({ prompt: "<질문>", sessionId: null, model: null, permission: perm, extraArgs: [] }).args;
+    def.build({ prompt: `<${tr("settings.phPrompt")}>`, sessionId: null, model: null, permission: perm, extraArgs: [] })
+      .args;
   const a = mk("safe");
   const b = mk(p);
   let i = 0;
@@ -108,6 +116,7 @@ function CommitField({
   hint?: ReactNode;
   trailing?: ReactNode;
 }) {
+  const t = useT();
   const [draft, setDraft] = useState(value);
   const [saved, setSaved] = useState(false);
   useEffect(() => setDraft(value), [value]);
@@ -125,7 +134,7 @@ function CommitField({
     <label className="block space-y-1.5">
       <span className="flex items-center gap-2 text-xs text-fg-2">
         {label}
-        {saved && <span className="text-ok">저장됨</span>}
+        {saved && <span className="text-ok">{t("secret.saved")}</span>}
       </span>
       <span className="flex gap-1.5">
         <input
@@ -145,6 +154,7 @@ function CommitField({
 }
 
 function AgentDetail({ def, onEdit }: { def: AgentDef; onEdit: () => void }) {
+  const t = useT();
   const prefs = useApp((s) => s.settings.agents[def.id]) ?? {};
   const status = useApp((s) => s.statuses[def.id]);
   const permission = useApp((s) => s.settings.permission);
@@ -162,7 +172,13 @@ function AgentDetail({ def, onEdit }: { def: AgentDef; onEdit: () => void }) {
     () => (def.env ?? []).map((e) => e.name).filter((n) => secrets[n]?.stored),
     [def.env, secrets],
   );
-  const preview = commandPreview(def, { model: prefs.model, extraArgs: prefs.extraArgs, permission, addDirs, env: storedEnv });
+  const preview = commandPreview(def, {
+    model: prefs.model,
+    extraArgs: prefs.extraArgs,
+    permission,
+    addDirs,
+    env: storedEnv,
+  });
   // 같은 이름의 변수를 쓰는 다른 에이전트 — 키 하나가 여러 에이전트의 인증을 바꾼다는 걸 여기서도 보여 준다.
   const allDefs = useAgents();
   const catalog = useMemo(() => envCatalog(allDefs), [allDefs]);
@@ -175,7 +191,7 @@ function AgentDetail({ def, onEdit }: { def: AgentDef; onEdit: () => void }) {
     <div className="space-y-4 border-b border-line bg-chassis/45 pt-4 pr-5 pb-5 pl-[64px]">
       {def.env && def.env.length > 0 && (
         <div className="space-y-3 border-b border-line pb-5">
-          <p className="text-xs text-fg-3">API 키를 넣으면 CLI 로그인 대신 그 키로 실행합니다. 같은 이름의 변수는 다른 에이전트와 함께 씁니다.</p>
+          <p className="text-xs text-fg-3">{t("settings.keysNote")}</p>
           {def.env.map((e) => (
             <SecretField
               key={e.name}
@@ -191,20 +207,22 @@ function AgentDetail({ def, onEdit }: { def: AgentDef; onEdit: () => void }) {
       )}
       <div className="grid grid-cols-2 gap-4">
         <CommitField
-          label="모델"
+          label={t("info.model")}
           value={prefs.model ?? ""}
-          placeholder={def.modelHint ? `CLI 기본값 (예: ${def.modelHint})` : "CLI 기본값"}
+          placeholder={
+            def.modelHint ? t("settings.modelDefaultEg", { hint: def.modelHint }) : t("settings.modelDefault")
+          }
           onCommit={(model) => setAgentPrefs(def.id, { model })}
         />
         <CommitField
-          label="실행 파일 경로"
+          label={t("settings.exePath")}
           value={prefs.path ?? ""}
           mono
-          placeholder={status?.path ?? `PATH 에서 ${def.program} 검색`}
+          placeholder={status?.path ?? t("settings.searchPath", { program: def.program })}
           onCommit={setPath}
           trailing={
             <IconButton
-              label="찾아보기"
+              label={t("settings.browse")}
               className="size-8"
               onClick={async () => {
                 const p = await pickFile(prefs.path || status?.path || null);
@@ -217,25 +235,25 @@ function AgentDetail({ def, onEdit }: { def: AgentDef; onEdit: () => void }) {
         />
       </div>
       <CommitField
-        label="추가 인자"
+        label={t("settings.extraArgs")}
         value={prefs.extraArgs ?? ""}
         mono
         placeholder="--max-turns 5"
-        hint="공백 구분, 따옴표 지원. 기본 인자 뒤에 붙습니다."
+        hint={t("settings.extraArgsHint")}
         onCommit={(extraArgs) => setAgentPrefs(def.id, { extraArgs })}
       />
       <div className="space-y-1.5">
-        <span className="text-xs text-fg-2">실행 명령 미리보기</span>
+        <span className="text-xs text-fg-2">{t("settings.preview")}</span>
         <pre className={clsx(wellClass, "overflow-x-auto")}>
           <PreviewLine line={preview.line} />
         </pre>
-        {preview.stdin && <p className="text-xs text-fg-3">질문은 표준 입력(stdin)으로 전달합니다.</p>}
+        {preview.stdin && <p className="text-xs text-fg-3">{t("settings.stdin")}</p>}
       </div>
       <div className="flex items-center gap-2">
         {def.homepage && (
           <Button size="sm" variant="ghost" onClick={() => void openExternal(def.homepage!)}>
             <ExternalLink className="size-3.5" />
-            홈페이지
+            {t("install.homepage")}
           </Button>
         )}
         {def.custom && (
@@ -243,23 +261,23 @@ function AgentDetail({ def, onEdit }: { def: AgentDef; onEdit: () => void }) {
             <span className="ml-auto" />
             {confirmDelete ? (
               <>
-                <span className="text-xs text-danger-fg">{def.name}을(를) 삭제할까요?</span>
+                <span className="text-xs text-danger-fg">{t("settings.confirmDelete", { name: def.name })}</span>
                 <Button size="sm" variant="ghost" onClick={() => setConfirmDelete(false)}>
-                  취소
+                  {t("common.cancel")}
                 </Button>
                 <Button size="sm" variant="danger" onClick={() => removeCustom(def.id)}>
-                  삭제
+                  {t("settings.delete")}
                 </Button>
               </>
             ) : (
               <>
                 <Button size="sm" onClick={onEdit}>
                   <Pencil className="size-3.5" />
-                  편집
+                  {t("settings.edit")}
                 </Button>
                 <Button size="sm" variant="ghost" onClick={() => setConfirmDelete(true)}>
                   <Trash2 className="size-3.5" />
-                  삭제
+                  {t("settings.delete")}
                 </Button>
               </>
             )}
@@ -281,6 +299,7 @@ function AgentRow({
   onToggleExpand: () => void;
   onEdit: () => void;
 }) {
+  const t = useT();
   const settings = useApp((s) => s.settings);
   const statuses = useApp((s) => s.statuses);
   const install = useApp((s) => s.installs[def.id]);
@@ -295,17 +314,17 @@ function AgentRow({
     state = (
       <span className="flex items-center gap-1.5 text-xs text-fg-2">
         <LoaderCircle className="size-3.5 animate-spin" />
-        설치 중
+        {t("install.installing")}
       </span>
     );
-  else if (!status) state = <span className="text-xs text-fg-3">확인 중</span>;
+  else if (!status) state = <span className="text-xs text-fg-3">{t("settings.checking")}</span>;
   else if (status.installed)
     state = (
       <span className="truncate font-mono text-[12px] text-fg-2 tabular-nums" title={status.path ?? undefined}>
-        {status.version ? (status.version.match(/\d+\.\d+[\w.-]*/)?.[0] ?? status.version) : "설치됨"}
+        {status.version ? (status.version.match(/\d+\.\d+[\w.-]*/)?.[0] ?? status.version) : t("settings.installed")}
       </span>
     );
-  else state = <span className="text-xs text-fg-3">미설치</span>;
+  else state = <span className="text-xs text-fg-3">{t("settings.notInstalled")}</span>;
 
   return (
     <>
@@ -318,45 +337,59 @@ function AgentRow({
         <Switch
           checked={enabled}
           onChange={(v) => setAgentPrefs(def.id, { enabled: v })}
-          label={`${def.name} 전송창에 표시`}
+          label={t("settings.showInComposer", { name: def.name })}
         />
         <AgentTip color={def.color} hollow={status?.installed === false} className="ml-1" />
         <div className="flex min-w-0 flex-1 items-center gap-2.5">
-          <span className={clsx("truncate text-[13.5px] font-medium", status?.installed === false ? "text-fg-2" : "text-fg")}>
+          <span
+            className={clsx(
+              "truncate text-[13.5px] font-medium",
+              status?.installed === false ? "text-fg-2" : "text-fg",
+            )}
+          >
             {def.name}
           </span>
           <span className="truncate text-xs text-fg-3">{def.vendor}</span>
           {def.custom ? (
-            <Badge>커스텀</Badge>
+            <Badge>{t("agents.custom")}</Badge>
           ) : def.verified ? (
             <span
               className="inline-flex shrink-0 items-center gap-1 text-xs text-fg-3"
-              title="실제 CLI 로 출력 형식·세션 이어가기를 확인했습니다"
+              title={t("settings.verifiedTitle")}
             >
               <ShieldCheck className="size-3.5" />
-              검증됨
+              {t("settings.verified")}
             </span>
           ) : (
-            <span className="shrink-0 text-xs text-fg-3" title="공식 문서 기준 플래그라 버전에 따라 다를 수 있습니다">
-              미검증
+            <span className="shrink-0 text-xs text-fg-3" title={t("settings.unverifiedTitle")}>
+              {t("settings.unverified")}
             </span>
           )}
         </div>
         <div className="w-28 text-right">{state}</div>
-        <div className="flex w-[104px] items-center justify-end gap-1">
+        <div className="flex w-[112px] items-center justify-end gap-1">
+          {install?.status === "running" && (
+            <Button size="sm" variant="ghost" onClick={() => openInstall(def.id)}>
+              {t("settings.viewProgress")}
+            </Button>
+          )}
           {status?.installed === false && install?.status !== "running" && (
             <Button size="sm" variant="ghost" onClick={() => openInstall(def.id)}>
               {cmd ? (
                 <>
                   <Download className="size-3.5" />
-                  설치
+                  {t("common.install")}
                 </>
               ) : (
-                "안내"
+                t("settings.howTo")
               )}
             </Button>
           )}
-          <IconButton label={expanded ? "접기" : "상세 설정"} onClick={onToggleExpand} aria-expanded={expanded}>
+          <IconButton
+            label={expanded ? t("common.collapse") : t("settings.details")}
+            onClick={onToggleExpand}
+            aria-expanded={expanded}
+          >
             <ChevronDown className={clsx("transition-transform duration-150", expanded && "rotate-180")} />
           </IconButton>
         </div>
@@ -366,14 +399,16 @@ function AgentRow({
   );
 }
 
-const PARSERS: { kind: ParserKind; label: string; desc: string }[] = [
-  { kind: "text", label: "일반 텍스트", desc: "출력을 그대로 마크다운으로 표시합니다." },
-  { kind: "claude", label: "Claude stream-json", desc: "Claude Code, Qwen Code, Amp 와 같은 줄 단위 JSON." },
-  { kind: "codex", label: "Codex JSON", desc: "codex exec --json 형식 (thread / item 이벤트)." },
-  { kind: "gemini", label: "Gemini stream-json", desc: "gemini -o stream-json 형식." },
+/** 이름(label)이 사전 키가 아니면 형식 이름 그대로 보인다. */
+const PARSERS: { kind: ParserKind; label: string; key?: MessageKey; desc: MessageKey }[] = [
+  { kind: "text", label: "", key: "custom.parserText", desc: "custom.parserTextDesc" },
+  { kind: "claude", label: "Claude stream-json", desc: "custom.parserClaudeDesc" },
+  { kind: "codex", label: "Codex JSON", desc: "custom.parserCodexDesc" },
+  { kind: "gemini", label: "Gemini stream-json", desc: "custom.parserGeminiDesc" },
 ];
 
 function CustomForm({ initial, prefill, onDone }: { initial?: CustomAgent; prefill?: string; onDone: () => void }) {
+  const t = useT();
   const count = useApp((s) => s.settings.custom.length);
   const permission = useApp((s) => s.settings.permission);
   const { saveCustom, setAgentPrefs, detect } = useApp.getState();
@@ -389,10 +424,16 @@ function CustomForm({ initial, prefill, onDone }: { initial?: CustomAgent; prefi
         color: CUSTOM_COLORS[count % CUSTOM_COLORS.length],
       },
   );
-  const [check, setCheck] = useState<{ state: "idle" | "checking" | "ok" | "missing"; text?: string }>({ state: "idle" });
+  const [check, setCheck] = useState<{ state: "idle" | "checking" | "ok" | "missing"; text?: string }>({
+    state: "idle",
+  });
   const [tried, setTried] = useState(false);
   const set = (patch: Partial<CustomAgent>) => setForm((f) => ({ ...f, ...patch }));
-  const def = customToDef({ ...form, name: form.name || "새 에이전트", program: form.program || "<명령>" });
+  const def = customToDef({
+    ...form,
+    name: form.name || t("custom.newAgent"),
+    program: form.program || `<${t("settings.phCommand")}>`,
+  });
   const preview = commandPreview(def, { permission });
   const badEnv = (form.envKeys ?? "").split(/[\s,]+/).filter((n) => n && !validEnvName(n));
   const valid = form.name.trim() && form.program.trim() && !badEnv.length;
@@ -430,39 +471,43 @@ function CustomForm({ initial, prefill, onDone }: { initial?: CustomAgent; prefi
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex h-14 shrink-0 items-center gap-2 border-b border-line pr-5 pl-3.5">
-        <IconButton label="목록으로" onClick={onDone}>
+        <IconButton label={t("custom.back")} onClick={onDone}>
           <ArrowLeft />
         </IconButton>
-        <h3 className="text-[15px] font-semibold tracking-[-0.01em] text-fg">{initial ? "커스텀 에이전트 편집" : "커스텀 에이전트 추가"}</h3>
+        <h3 className="text-[15px] font-semibold tracking-[-0.01em] text-fg">
+          {initial ? t("custom.editTitle") : t("custom.addTitle")}
+        </h3>
       </div>
       <div className="min-h-0 flex-1 space-y-5 overflow-y-auto p-5">
         <div className="grid grid-cols-2 gap-4">
           <label className="block space-y-1">
-            {label("이름", true)}
+            {label(t("custom.name"), true)}
             <input
               value={form.name}
               data-autofocus
               onChange={(e) => set({ name: e.target.value })}
-              placeholder="예: My Agent"
+              placeholder={t("custom.namePh")}
               aria-invalid={tried && !form.name.trim()}
               className={fieldClass}
             />
-            {tried && !form.name.trim() && <span className="block text-xs text-danger-fg">이름을 입력하세요.</span>}
+            {tried && !form.name.trim() && (
+              <span className="block text-xs text-danger-fg">{t("custom.nameRequired")}</span>
+            )}
           </label>
           <label className="block space-y-1">
-            {label("실행 명령", true)}
+            {label(t("custom.program"), true)}
             <span className="flex gap-1.5">
               <input
                 value={form.program}
                 spellCheck={false}
                 onChange={(e) => set({ program: e.target.value })}
                 onBlur={() => void verify()}
-                placeholder="예: my-cli 또는 전체 경로"
+                placeholder={t("custom.programPh")}
                 aria-invalid={tried && !form.program.trim()}
                 className={clsx(fieldClass, "font-mono text-[12.5px] placeholder:font-sans")}
               />
               <IconButton
-                label="찾아보기"
+                label={t("settings.browse")}
                 className="size-8"
                 onClick={async () => {
                   const p = await pickFile(form.program || null);
@@ -476,7 +521,7 @@ function CustomForm({ initial, prefill, onDone }: { initial?: CustomAgent; prefi
               </IconButton>
             </span>
             {tried && !form.program.trim() ? (
-              <span className="block min-h-4 text-xs text-danger-fg">실행 명령을 입력하세요.</span>
+              <span className="block min-h-4 text-xs text-danger-fg">{t("custom.programRequired")}</span>
             ) : (
               <span
                 className={clsx(
@@ -484,42 +529,42 @@ function CustomForm({ initial, prefill, onDone }: { initial?: CustomAgent; prefi
                   check.state === "ok" ? "text-fg-2" : check.state === "missing" ? "text-warn" : "text-fg-3",
                 )}
               >
-                {check.state === "checking" && "확인 중…"}
-                {check.state === "ok" && `PATH 에서 찾음: ${check.text}`}
-                {check.state === "missing" && "찾을 수 없음. 설치하거나 전체 경로를 입력하세요"}
+                {check.state === "checking" && t("custom.checking")}
+                {check.state === "ok" && t("custom.found", { path: check.text ?? "" })}
+                {check.state === "missing" && t("custom.notFound")}
               </span>
             )}
           </label>
         </div>
 
         <label className="block space-y-1">
-          {label("인자 템플릿")}
+          {label(t("custom.args"))}
           <input
             value={form.argsTemplate}
             spellCheck={false}
             onChange={(e) => set({ argsTemplate: e.target.value })}
-            placeholder="예: chat --json {prompt}"
+            placeholder={t("custom.argsPh")}
             className={clsx(fieldClass, "font-mono text-[12.5px] placeholder:font-sans")}
           />
           <span className="flex items-center gap-1.5 pt-0.5 text-xs text-fg-3">
-            {["{prompt}", "{model}"].map((t) => (
+            {["{prompt}", "{model}"].map((token) => (
               <button
-                key={t}
+                key={token}
                 type="button"
-                onClick={() => set({ argsTemplate: `${form.argsTemplate.trim()} ${t}`.trim() })}
+                onClick={() => set({ argsTemplate: `${form.argsTemplate.trim()} ${token}`.trim() })}
                 className="rounded bg-raised px-1.5 py-0.5 font-mono text-[12px] text-fg-2 hover:bg-raised-2 hover:text-fg"
               >
-                + {t}
+                + {token}
               </button>
             ))}
             <span className="ml-1">
-              <code className="font-mono">{"{prompt}"}</code>가 없으면 질문을 stdin 으로 전달합니다.
+              {rich("custom.argsHint", { token: <code className="font-mono">{"{prompt}"}</code> })}
             </span>
           </span>
         </label>
 
         <fieldset className="space-y-1.5">
-          <legend className="mb-1 text-xs text-fg-2">출력 형식</legend>
+          <legend className="mb-1 text-xs text-fg-2">{t("custom.parser")}</legend>
           <div className="grid grid-cols-2 gap-2">
             {PARSERS.map((p) => (
               <label
@@ -537,8 +582,8 @@ function CustomForm({ initial, prefill, onDone }: { initial?: CustomAgent; prefi
                   className="mt-0.5 accent-[var(--color-fg)]"
                 />
                 <span>
-                  <span className="block text-[13px] text-fg">{p.label}</span>
-                  <span className="block text-xs leading-4 text-fg-3">{p.desc}</span>
+                  <span className="block text-[13px] text-fg">{p.key ? t(p.key) : p.label}</span>
+                  <span className="block text-xs leading-4 text-fg-3">{t(p.desc)}</span>
                 </span>
               </label>
             ))}
@@ -546,7 +591,7 @@ function CustomForm({ initial, prefill, onDone }: { initial?: CustomAgent; prefi
         </fieldset>
 
         <label className="block space-y-1">
-          {label("API 키 환경 변수 (선택)")}
+          {label(t("custom.envKeys"))}
           <input
             value={form.envKeys ?? ""}
             spellCheck={false}
@@ -556,31 +601,29 @@ function CustomForm({ initial, prefill, onDone }: { initial?: CustomAgent; prefi
             className={clsx(fieldClass, "font-mono text-[12.5px] placeholder:font-sans")}
           />
           <span className={clsx("block text-xs", badEnv.length ? "text-danger-fg" : "text-fg-3")}>
-            {badEnv.length
-              ? `올바르지 않은 이름: ${badEnv.join(", ")} (영문·숫자·밑줄만)`
-              : "쉼표로 구분. 값은 저장 후 'API 키' 탭에서 넣으며, 이 에이전트를 실행할 때만 전달됩니다."}
+            {badEnv.length ? t("custom.envBad", { names: badEnv.join(", ") }) : t("custom.envHint")}
           </span>
         </label>
 
         <div className="grid grid-cols-2 gap-4">
           <label className="block space-y-1">
-            {label("설치 명령 (선택)")}
+            {label(t("custom.install"))}
             <input
               value={form.install ?? ""}
               spellCheck={false}
               onChange={(e) => set({ install: e.target.value })}
-              placeholder="예: npm install -g my-cli"
+              placeholder={t("custom.installPh")}
               className={clsx(fieldClass, "font-mono text-[12.5px] placeholder:font-sans")}
             />
           </label>
           <fieldset className="space-y-1">
-            <legend className="mb-1 text-xs text-fg-2">색</legend>
+            <legend className="mb-1 text-xs text-fg-2">{t("custom.color")}</legend>
             <div className="flex h-8 items-center gap-2">
               {CUSTOM_COLORS.map((c) => (
                 <button
                   key={c}
                   type="button"
-                  aria-label={`색 ${c}`}
+                  aria-label={t("custom.colorAria", { color: c })}
                   aria-pressed={form.color === c}
                   onClick={() => set({ color: c })}
                   style={{ background: c }}
@@ -593,29 +636,29 @@ function CustomForm({ initial, prefill, onDone }: { initial?: CustomAgent; prefi
 
         <div className="space-y-1.5">
           <span className="flex items-center gap-2 text-xs text-fg-2">
-            실행될 명령
+            {t("custom.willRun")}
             <span className="flex items-center gap-1.5 text-fg-3">
               <AgentTip color={form.color} size={8} />
-              {form.name.trim() || "새 에이전트"}
+              {form.name.trim() || t("custom.newAgent")}
             </span>
           </span>
           <pre className={wellClass}>
             <PreviewLine line={preview.line} />
           </pre>
-          {preview.stdin && <p className="text-xs text-fg-3">질문은 표준 입력(stdin)으로 전달합니다.</p>}
+          {preview.stdin && <p className="text-xs text-fg-3">{t("settings.stdin")}</p>}
         </div>
       </div>
       <div className="flex shrink-0 items-center justify-end gap-2 border-t border-line px-5 py-3">
         {tried && !valid && (
           <span className="mr-auto text-xs text-danger-fg">
-            {badEnv.length ? "환경 변수 이름을 고쳐 주세요." : "이름과 실행 명령은 필수입니다."}
+            {badEnv.length ? t("custom.fixEnv") : t("custom.required")}
           </span>
         )}
         <Button variant="ghost" onClick={onDone}>
-          취소
+          {t("common.cancel")}
         </Button>
         <Button variant="primary" onClick={submit}>
-          {initial ? "저장" : "에이전트 추가"}
+          {initial ? t("common.save") : t("custom.add")}
         </Button>
       </div>
     </div>
@@ -625,6 +668,7 @@ function CustomForm({ initial, prefill, onDone }: { initial?: CustomAgent; prefi
 type Filter = "all" | "installed" | "missing" | "custom";
 
 function AgentsPane() {
+  const t = useT();
   const agents = useAgents();
   const settings = useApp((s) => s.settings);
   const statuses = useApp((s) => s.statuses);
@@ -683,22 +727,22 @@ function AgentsPane() {
           <input
             value={q}
             onChange={(e) => setQ(e.target.value)}
-            aria-label="에이전트 검색"
-            placeholder="이름·명령어 검색"
+            aria-label={t("settings.searchAgents")}
+            placeholder={t("settings.searchPh")}
             data-autofocus
             className={clsx(fieldClass, "pl-8")}
           />
         </div>
         <Segmented
-          label="필터"
+          label={t("settings.filter")}
           value={filter}
           onChange={setFilter}
           options={(
             [
-              ["all", "전체"],
-              ["installed", "설치됨"],
-              ["missing", "미설치"],
-              ["custom", "커스텀"],
+              ["all", t("settings.filterAll")],
+              ["installed", t("settings.installed")],
+              ["missing", t("settings.notInstalled")],
+              ["custom", t("agents.custom")],
             ] as const
           ).map(([k, label]) => ({
             value: k,
@@ -711,12 +755,17 @@ function AgentsPane() {
           }))}
         />
         <span className="ml-auto" />
-        <IconButton label="설치된 에이전트 다시 찾기" className="size-8" onClick={() => void detect()} disabled={detecting}>
+        <IconButton
+          label={t("settings.redetect")}
+          className="size-8"
+          onClick={() => void detect()}
+          disabled={detecting}
+        >
           <RefreshCw className={clsx(detecting && "animate-spin")} />
         </IconButton>
         <Button onClick={() => setEditing("new")}>
           <Plus className="size-4" />
-          커스텀 에이전트
+          {t("settings.customAgent")}
         </Button>
       </div>
 
@@ -734,24 +783,24 @@ function AgentsPane() {
         ) : (
           <div className="flex flex-col items-center gap-3 py-16 text-center">
             <p className="text-[13px] text-fg-2">
-              {needle ? `'${q.trim()}'와 일치하는 에이전트가 없습니다.` : "이 필터에 해당하는 에이전트가 없습니다."}
+              {needle ? t("settings.noMatch", { q: q.trim() }) : t("settings.noFilterMatch")}
             </p>
             <Button onClick={() => setEditing("new")}>
               <Plus className="size-4" />
-              커스텀 에이전트로 추가
+              {t("settings.addAsCustom")}
             </Button>
           </div>
         )}
       </div>
       <p className="shrink-0 border-t border-line px-5 py-2.5 text-xs leading-5 text-fg-3">
-        스위치를 켠 에이전트만 전송창에 나타납니다. 미검증 프리셋은 버전에 따라 플래그가 다를 수 있으니 상세 설정의 추가
-        인자로 맞추세요.
+        {t("settings.agentsFootnote")}
       </p>
     </div>
   );
 }
 
 function KeysPane() {
+  const t = useT();
   const agents = useAgents();
   const settings = useApp((s) => s.settings);
   const statuses = useApp((s) => s.statuses);
@@ -764,23 +813,20 @@ function KeysPane() {
     <div className="flex h-full min-h-0 flex-col">
       <div className="shrink-0 space-y-1.5 border-b border-line px-6 pt-5 pb-4">
         <div className="flex items-center gap-3">
-          <h3 className="text-[15px] font-semibold tracking-[-0.01em] text-fg">API 키</h3>
+          <h3 className="text-[15px] font-semibold tracking-[-0.01em] text-fg">{t("settings.tabKeys")}</h3>
           <span className="flex-1" />
           <label className="flex items-center gap-2 text-xs text-fg-2">
-            <Switch checked={all} onChange={setAll} label="모든 에이전트의 변수 보기" />
-            모든 에이전트
+            <Switch checked={all} onChange={setAll} label={t("settings.allAgentsAria")} />
+            {t("settings.allAgents")}
           </label>
         </div>
-        <p className="max-w-[70ch] text-[13px] leading-5 text-fg-3">
-          키는 이 PC의 OS 자격 증명 저장소(Windows 자격 증명 관리자)에 저장되고, 그 키를 쓰는 에이전트를 실행할 때만 환경
-          변수로 전달됩니다. 비워 두면 각 CLI 의 로그인 상태나 시스템 환경 변수를 그대로 씁니다.
-        </p>
+        <p className="max-w-[70ch] text-[13px] leading-5 text-fg-3">{t("settings.keysIntro")}</p>
       </div>
       <div className="min-h-0 flex-1 divide-y divide-line overflow-y-auto px-6">
         {catalog.length ? (
           catalog.map(({ spec, agents: users }) => <SecretField key={spec.name} spec={spec} agents={users} />)
         ) : (
-          <p className="py-10 text-center text-[13px] text-fg-3">표시 중인 에이전트가 쓰는 API 키가 없습니다.</p>
+          <p className="py-10 text-center text-[13px] text-fg-3">{t("settings.noKeys")}</p>
         )}
       </div>
     </div>
@@ -788,6 +834,7 @@ function KeysPane() {
 }
 
 function PermissionPane() {
+  const t = useT();
   const permission = useApp((s) => s.settings.permission);
   const setPermission = useApp((s) => s.setPermission);
   // 상단 권한 메뉴에서 '전체 자동 승인'을 골라 들어왔으면 확인 단계부터 보여 준다.
@@ -826,10 +873,10 @@ function PermissionPane() {
         <span className={clsx("mt-0.5 [&_svg]:size-4", item.tone)}>{item.icon}</span>
         <span className="min-w-0">
           <span className="block text-[13px] font-medium text-fg">
-            {item.label}
-            {k === "safe" && <span className="font-normal text-fg-3"> (기본)</span>}
+            {t(item.label)}
+            {k === "safe" && <span className="font-normal text-fg-3"> {t("settings.default")}</span>}
           </span>
-          <span className="block text-xs leading-5 text-fg-3">{item.desc}</span>
+          <span className="block text-xs leading-5 text-fg-3">{t(item.desc)}</span>
         </span>
       </label>
     );
@@ -838,10 +885,8 @@ function PermissionPane() {
   return (
     <div className="h-full overflow-y-auto px-6 pt-5 pb-6">
       <div className="max-w-2xl space-y-3">
-        <h3 className="text-[15px] font-semibold tracking-[-0.01em] text-fg">권한</h3>
-        <p className="text-[13px] leading-5 text-fg-3">
-          모든 에이전트에 같은 단계가 적용됩니다. 각 CLI 의 해당 플래그로 바뀌어 전달됩니다.
-        </p>
+        <h3 className="text-[15px] font-semibold tracking-[-0.01em] text-fg">{t("settings.tabPermission")}</h3>
+        <p className="text-[13px] leading-5 text-fg-3">{t("settings.permIntro")}</p>
         <div className="-mx-3.5 space-y-1 pt-1">
           {option("safe")}
           {option("edit")}
@@ -853,16 +898,20 @@ function PermissionPane() {
           <div className="space-y-3 rounded-lg bg-danger/10 p-4">
             <p className="flex gap-2 text-[13px] leading-5 text-danger-fg">
               <TriangleAlert className="mt-0.5 size-4 shrink-0" />
-              모든 에이전트가 파일 삭제·명령 실행을 포함한 모든 작업을 확인 없이 수행합니다. 작업 폴더 밖의 파일도 바뀔 수
-              있습니다. 신뢰하는 폴더에서만 쓰세요.
+              {t("settings.fullWarn")}
             </p>
             <label className="flex items-center gap-2 text-[13px] text-fg">
-              <input type="checkbox" checked={ack} onChange={(e) => setAck(e.target.checked)} className="accent-[var(--color-danger)]" />
-              이해했습니다
+              <input
+                type="checkbox"
+                checked={ack}
+                onChange={(e) => setAck(e.target.checked)}
+                className="accent-[var(--color-danger)]"
+              />
+              {t("settings.understand")}
             </label>
             <div className="flex gap-2">
               <Button variant="ghost" onClick={() => setPending(false)}>
-                취소
+                {t("common.cancel")}
               </Button>
               <Button
                 variant="danger"
@@ -872,20 +921,20 @@ function PermissionPane() {
                   setPending(false);
                 }}
               >
-                전체 자동 승인 켜기
+                {t("settings.fullEnable")}
               </Button>
             </div>
           </div>
         )}
 
         <details className="group pt-2">
-          <summary className="cursor-pointer text-[13px] text-fg-2 hover:text-fg">에이전트별 적용 플래그 보기</summary>
+          <summary className="cursor-pointer text-[13px] text-fg-2 hover:text-fg">{t("settings.flagsSummary")}</summary>
           <table className="mt-3 w-full text-left text-xs">
             <thead className="text-fg-3">
               <tr className="border-b border-line">
-                <th className="py-1.5 font-normal">에이전트</th>
-                <th className="py-1.5 font-normal">편집 허용</th>
-                <th className="py-1.5 font-normal">전체 자동 승인</th>
+                <th className="py-1.5 font-normal">{t("settings.colAgent")}</th>
+                <th className="py-1.5 font-normal">{t("perm.edit")}</th>
+                <th className="py-1.5 font-normal">{t("perm.full")}</th>
               </tr>
             </thead>
             <tbody>
@@ -894,7 +943,7 @@ function PermissionPane() {
                   <td className="py-1.5 pr-3 text-fg-2">{a.name}</td>
                   {(["edit", "full"] as const).map((p) => (
                     <td key={p} className="py-1.5 pr-3 font-mono text-[12px] text-fg-2">
-                      {permissionFlags(a, p) || <span className="font-sans text-fg-4">없음</span>}
+                      {permissionFlags(a, p) || <span className="font-sans text-fg-4">{t("settings.none")}</span>}
                     </td>
                   ))}
                 </tr>
@@ -907,21 +956,157 @@ function PermissionPane() {
   );
 }
 
+/** 앱 버전과 업데이트 확인. 확인 결과는 버튼 옆에 그대로 적는다 — 최신인지, 새 버전이 있는지, 확인하지 못했는지. */
+function AboutPane() {
+  const t = useT();
+  const language = useApp((s) => s.settings.language) ?? "auto";
+  const setLanguage = useApp((s) => s.setLanguage);
+  const version = useUpdate((s) => s.version);
+  const info = useUpdate((s) => s.info);
+  const check = useUpdate((s) => s.check);
+  const checkedAt = useUpdate((s) => s.checkedAt);
+  const phase = useUpdate((s) => s.phase);
+  const { checkNow, loadVersion, openDialog } = useUpdate.getState();
+  useEffect(() => {
+    if (!version) void loadVersion();
+  }, [version, loadVersion]);
+  const installing = phase === "preparing" || phase === "downloading" || phase === "installing";
+
+  let result: ReactNode;
+  if (check === "checking")
+    result = (
+      <span className="flex items-center gap-2 text-fg-2">
+        <LoaderCircle aria-hidden className="size-4 animate-spin" />
+        {t("about.checking")}
+      </span>
+    );
+  else if (check === "available" && info)
+    result = (
+      <span className="flex flex-wrap items-center gap-x-3 gap-y-2 text-fg">
+        {t("about.available", { version: info.version })}
+        <Button size="sm" onClick={() => openDialog(true)}>
+          {installing ? t("about.viewProgress") : t("about.seeChanges")}
+        </Button>
+      </span>
+    );
+  else if (check === "latest")
+    result = (
+      <span className="flex items-center gap-2 text-fg">
+        <CircleCheck aria-hidden className="size-4 shrink-0 text-ok" />
+        {t("about.latest")}
+      </span>
+    );
+  else if (check === "failed")
+    result = (
+      <span className="flex items-start gap-2 text-danger-fg">
+        <CircleX aria-hidden className="mt-0.5 size-4 shrink-0 text-danger" />
+        {t("about.failed")}
+      </span>
+    );
+  else if (check === "unsupported") result = <span className="text-fg-2">{t("about.unsupported")}</span>;
+  else result = null;
+
+  return (
+    <div className="h-full overflow-y-auto px-6 pt-5 pb-6">
+      <div className="max-w-2xl">
+        <h3 className="text-[15px] font-semibold tracking-[-0.01em] text-fg">{t("settings.tabAbout")}</h3>
+        <div className="mt-4 flex items-center gap-3.5">
+          {/* AppMark 의 기본 크기(22px)보다 크게 — 자식 선택자로 덮는다 */}
+          <span className="shrink-0 [&>svg]:size-11">
+            <AppMark />
+          </span>
+          <div className="min-w-0">
+            <p className="text-[15px] font-semibold text-fg">Multi Chat</p>
+            <p className="mt-0.5 text-[13px] text-fg-3">
+              {rich("about.version", {
+                version: (
+                  <span className="font-mono text-[12.5px] text-fg-2 tabular-nums">
+                    {version ?? t("settings.checking")}
+                  </span>
+                ),
+              })}
+            </p>
+          </div>
+        </div>
+
+        <h4 className="mt-8 text-[13px] font-semibold text-fg">{t("about.language")}</h4>
+        <p className="mt-1.5 text-[13px] leading-5 break-keep text-fg-3">{t("about.languageNote")}</p>
+        <div className="mt-4 flex">
+          <Segmented<LanguagePref>
+            label={t("about.language")}
+            value={language}
+            onChange={setLanguage}
+            options={[
+              { value: "auto", label: t("about.languageAuto") },
+              { value: "ko", label: <span lang="ko">한국어</span> },
+              { value: "en", label: <span lang="en">English</span> },
+            ]}
+          />
+        </div>
+
+        <h4 className="mt-8 text-[13px] font-semibold text-fg">{t("about.update")}</h4>
+        <p className="mt-1.5 text-[13px] leading-5 break-keep text-fg-3">{t("about.updateNote")}</p>
+        <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-3">
+          <Button disabled={check === "checking" || installing} onClick={() => void checkNow(true)}>
+            <RefreshCw className={clsx("size-3.5", check === "checking" && "animate-spin")} />
+            {t("about.check")}
+          </Button>
+          <div role="status" aria-live="polite" className="min-w-0 text-[13px] leading-5">
+            {result}
+          </div>
+        </div>
+        {checkedAt != null && check !== "checking" && (
+          <p className="mt-3 text-xs text-fg-3 tabular-nums">
+            {t("about.lastChecked", {
+              time: new Intl.DateTimeFormat(intlLocale(), { hour: "numeric", minute: "2-digit" }).format(checkedAt),
+            })}
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function SettingsDialog() {
+  const t = useT();
   const tab = useApp((s) => s.settingsTab);
   const openSettings = useApp((s) => s.openSettings);
   const agentCount = useAgents().length;
   const storedCount = useApp((s) => Object.values(s.secrets).filter((x) => x.stored).length);
   const refreshSecrets = useApp((s) => s.refreshSecrets);
+  const newVersion = useUpdate((s) => s.info?.version);
   const close = () => openSettings(null);
   useEffect(() => {
     if (tab) void refreshSecrets();
   }, [tab, refreshSecrets]);
 
   const nav: [SettingsTab, string, ReactNode][] = [
-    ["agents", "에이전트", <span key="n" className="text-fg-3 tabular-nums">{agentCount}</span>],
-    ["keys", "API 키", storedCount ? <span key="k" className="text-fg-3 tabular-nums">{storedCount}</span> : null],
-    ["permission", "권한", null],
+    [
+      "agents",
+      t("settings.tabAgents"),
+      <span key="n" className="text-fg-3 tabular-nums">
+        {agentCount}
+      </span>,
+    ],
+    [
+      "keys",
+      t("settings.tabKeys"),
+      storedCount ? (
+        <span key="k" className="text-fg-3 tabular-nums">
+          {storedCount}
+        </span>
+      ) : null,
+    ],
+    ["permission", t("settings.tabPermission"), null],
+    [
+      "about",
+      t("settings.tabAbout"),
+      newVersion ? (
+        <span key="u" className="text-xs text-fg-3">
+          {t("topbar.newVersion")}
+        </span>
+      ) : null,
+    ],
   ];
 
   return (
@@ -933,7 +1118,7 @@ export function SettingsDialog() {
     >
       <nav className="flex flex-col gap-0.5 border-r border-line bg-chassis p-2.5">
         <h2 id="settings-title" className="px-2.5 pt-2 pb-3 text-[17px] font-semibold tracking-[-0.01em] text-fg">
-          설정
+          {t("common.settings")}
         </h2>
         {nav.map(([k, label, extra]) => (
           <button
@@ -953,11 +1138,19 @@ export function SettingsDialog() {
         <span className="mt-auto" />
         <Button variant="ghost" onClick={close} className="justify-start">
           <X className="size-4" />
-          닫기
+          {t("common.close")}
         </Button>
       </nav>
       <div className="min-h-0 min-w-0">
-        {tab === "permission" ? <PermissionPane /> : tab === "keys" ? <KeysPane /> : <AgentsPane />}
+        {tab === "about" ? (
+          <AboutPane />
+        ) : tab === "permission" ? (
+          <PermissionPane />
+        ) : tab === "keys" ? (
+          <KeysPane />
+        ) : (
+          <AgentsPane />
+        )}
       </div>
     </Dialog>
   );

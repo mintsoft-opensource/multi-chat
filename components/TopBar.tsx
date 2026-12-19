@@ -6,43 +6,35 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  CircleArrowUp,
   Columns3,
+  FileDown,
   FilePenLine,
   LayoutGrid,
+  LoaderCircle,
   Settings,
   ShieldAlert,
   ShieldCheck,
   TriangleAlert,
 } from "lucide-react";
 import { chatTitle } from "@/lib/chats";
+import { useT, type MessageKey } from "@/lib/i18n";
 import { useApp } from "@/lib/store";
 import type { Permission } from "@/lib/tools";
+import { useUpdate } from "@/lib/update";
 import { ProjectMenu } from "./ProjectMenu";
 import { oneLine } from "./projectFormat";
 import { IconButton, Segmented, floatClass } from "./ui";
 
-export const PERMISSIONS: Record<Permission, { label: string; desc: string; icon: ReactNode; tone: string }> = {
-  safe: {
-    label: "읽기 전용",
-    desc: "파일 수정·명령 실행 전에 CLI 기본 확인을 따릅니다 (비대화형이라 대부분 거부됨).",
-    icon: <ShieldCheck />,
-    tone: "text-fg-3",
-  },
-  edit: {
-    label: "편집 허용",
-    desc: "작업 폴더와 프로젝트 추가 폴더의 파일 편집을 자동 승인합니다.",
-    icon: <FilePenLine />,
-    tone: "text-warn",
-  },
-  full: {
-    label: "전체 자동 승인",
-    desc: "모든 명령 실행과 파일 변경을 확인 없이 승인합니다.",
-    icon: <ShieldAlert />,
-    tone: "text-danger",
-  },
+/** 권한 단계 — 이름·설명은 문구 키 (그릴 때 지금 언어로 옮긴다). */
+export const PERMISSIONS: Record<Permission, { label: MessageKey; desc: MessageKey; icon: ReactNode; tone: string }> = {
+  safe: { label: "perm.safe", desc: "perm.safeDesc", icon: <ShieldCheck />, tone: "text-fg-3" },
+  edit: { label: "perm.edit", desc: "perm.editDesc", icon: <FilePenLine />, tone: "text-warn" },
+  full: { label: "perm.full", desc: "perm.fullDesc", icon: <ShieldAlert />, tone: "text-danger" },
 };
 
 function PermissionMenu() {
+  const t = useT();
   const permission = useApp((s) => s.settings.permission);
   const { setPermission, openSettings } = useApp.getState();
   const [open, setOpen] = useState(false);
@@ -67,7 +59,7 @@ function PermissionMenu() {
         type="button"
         aria-haspopup="menu"
         aria-expanded={open}
-        title="에이전트에게 허용할 권한"
+        title={t("topbar.permTitle")}
         onClick={() => setOpen((v) => !v)}
         className={clsx(
           "flex h-7 items-center gap-1.5 rounded-md pr-1.5 pl-2 text-[13px] hover:bg-raised hover:text-fg",
@@ -75,7 +67,7 @@ function PermissionMenu() {
         )}
       >
         <span className={clsx("[&_svg]:size-4", p.tone)}>{p.icon}</span>
-        {p.label}
+        {t(p.label)}
         <ChevronDown className="size-3.5 text-fg-3" />
       </button>
       {open && (
@@ -98,8 +90,8 @@ function PermissionMenu() {
               >
                 <span className={clsx("mt-0.5 [&_svg]:size-4", item.tone)}>{item.icon}</span>
                 <span className="min-w-0 flex-1">
-                  <span className="block text-[13px] font-medium text-fg">{item.label}</span>
-                  <span className="block text-xs leading-[18px] text-fg-3">{item.desc}</span>
+                  <span className="block text-[13px] font-medium text-fg">{t(item.label)}</span>
+                  <span className="block text-xs leading-[18px] text-fg-3">{t(item.desc)}</span>
                 </span>
                 {permission === k && <Check className="mt-0.5 size-4 shrink-0 text-fg" />}
               </button>
@@ -118,6 +110,7 @@ function PermissionMenu() {
  * 질문을 이어 가거나 이름을 바꾼 대화에서만 나타난다.
  */
 function ChatTitle() {
+  const t = useT();
   const title = useApp((s) => (s.activeChat ? (s.chats.find((c) => c.id === s.activeChat)?.title ?? null) : null));
   const asking = useApp((s) => {
     const last = s.rounds.at(-1);
@@ -129,7 +122,7 @@ function ChatTitle() {
     <div className="flex min-w-0 items-center gap-1.5">
       <ChevronRight aria-hidden className="size-3.5 shrink-0 text-fg-4" />
       <p title={text} className="truncate text-[13px] text-fg-2">
-        <span className="sr-only">지금 대화: </span>
+        <span className="sr-only">{t("topbar.currentChat")}</span>
         {text}
       </p>
     </div>
@@ -137,12 +130,50 @@ function ChatTitle() {
 }
 
 /**
- * 상단 바. 왼쪽은 "어디서"(지금 프로젝트와 그 폴더, 그 안의 어느 대화), 오른쪽은 "어떻게"(권한 · 배치 · 설정).
+ * 새 버전 알림 — 새 버전을 찾았을 때만 나타나는 조용한 한 조각. 일을 막지 않고, 누르면 내용과 설치로 이어진다.
+ * 설치가 시작되면 같은 자리가 진행 상태를 보여 준다 (대화상자를 닫아도 여기서 다시 열 수 있다).
+ */
+function UpdateNotice() {
+  const t = useT();
+  const info = useUpdate((s) => s.info);
+  const phase = useUpdate((s) => s.phase);
+  const progress = useUpdate((s) => s.progress);
+  if (!info) return null;
+  const busy = phase === "preparing" || phase === "downloading" || phase === "installing";
+  return (
+    <button
+      type="button"
+      title={busy ? t("topbar.updateProgress") : t("topbar.updateAvailable", { version: info.version })}
+      onClick={() => useUpdate.getState().openDialog(true)}
+      className="flex h-7 shrink-0 items-center gap-1.5 rounded-md bg-raised pr-2.5 pl-2 text-[13px] whitespace-nowrap text-fg shadow-[inset_0_0_0_1px_var(--color-line-2)] transition-colors duration-[120ms] hover:bg-raised-2"
+    >
+      {busy ? (
+        <>
+          <LoaderCircle aria-hidden className="size-4 animate-spin text-fg-2" />
+          {t("topbar.updating")}
+          {phase === "downloading" && progress != null && (
+            <span className="text-fg-3 tabular-nums">{Math.round(progress * 100)}%</span>
+          )}
+        </>
+      ) : (
+        <>
+          <CircleArrowUp aria-hidden className="size-4 text-fg-2" />
+          {t("topbar.newVersion")} <span className="tabular-nums">{info.version}</span>
+        </>
+      )}
+    </button>
+  );
+}
+
+/**
+ * 상단 바. 왼쪽은 "어디서"(지금 프로젝트와 그 폴더, 그 안의 어느 대화), 오른쪽은 "어떻게"(권한 · 배치 · 내보내기 · 설정).
  * 앱 이름과 프로젝트·대화 목록은 왼쪽 사이드바에 있다.
  */
 export function TopBar() {
+  const t = useT();
   const layout = useApp((s) => s.layout);
-  const { setLayout, openSettings } = useApp.getState();
+  const activeChat = useApp((s) => s.activeChat);
+  const { setLayout, openSettings, exportChat } = useApp.getState();
 
   return (
     <header className="flex h-11 shrink-0 items-center gap-1 border-b border-line bg-chassis pr-2 pl-2">
@@ -150,34 +181,43 @@ export function TopBar() {
       <ChatTitle />
 
       <div className="ml-auto flex shrink-0 items-center gap-1.5 pl-3">
+        <UpdateNotice />
         <PermissionMenu />
         <Segmented
-          label="답변 칸 배치"
+          label={t("topbar.layout")}
           value={layout}
           onChange={setLayout}
           options={[
             {
               value: "columns",
-              title: "한 줄로 나란히 (가로 스크롤)",
+              title: t("topbar.columnsTitle"),
               label: (
                 <>
-                  <Columns3 />열
+                  <Columns3 />
+                  {t("topbar.columns")}
                 </>
               ),
             },
             {
               value: "auto",
-              title: "창 크기에 맞춰 자동 배치",
+              title: t("topbar.gridTitle"),
               label: (
                 <>
                   <LayoutGrid />
-                  격자
+                  {t("topbar.grid")}
                 </>
               ),
             },
           ]}
         />
-        <IconButton label="설정" onClick={() => openSettings("agents")}>
+        <IconButton
+          label={activeChat ? t("topbar.export") : t("topbar.exportEmpty")}
+          disabled={!activeChat}
+          onClick={() => activeChat && void exportChat(activeChat)}
+        >
+          <FileDown />
+        </IconButton>
+        <IconButton label={t("common.settings")} onClick={() => openSettings("agents")}>
           <Settings />
         </IconButton>
       </div>
@@ -205,7 +245,9 @@ export function Banner({
       )}
     >
       {tone === "danger" ? <ShieldAlert /> : <TriangleAlert />}
-      <span className={clsx("min-w-0 flex-1 truncate", tone === "danger" ? "font-medium text-fg" : "text-fg-2")}>{children}</span>
+      <span className={clsx("min-w-0 flex-1 truncate", tone === "danger" ? "font-medium text-fg" : "text-fg-2")}>
+        {children}
+      </span>
       {action}
     </div>
   );

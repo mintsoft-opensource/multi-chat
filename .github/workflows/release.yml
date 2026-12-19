@@ -57,10 +57,15 @@ jobs:
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # 자동 업데이트 파일(.sig)에 서명할 키 — 공개 키는 tauri.conf.json 의 plugins.updater.pubkey.
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
         with:
           tagName: ${{ env.TAG }}
           releaseName: Multi Chat ${{ env.TAG }}
+          # publish 작업이 태그 메시지(변경 내역)를 이 표시 위에 붙인다 — 표시 아래는 설치 안내.
           releaseBody: |
+            <!-- install -->
             Desktop installers for Windows, macOS and Linux are attached below.
 
             - **Windows**: `.msi` or `-setup.exe`. The installer is not code-signed, so SmartScreen may ask you to confirm ("More info" → "Run anyway").
@@ -69,15 +74,73 @@ jobs:
 
             The AI CLIs themselves (Claude Code, Codex, Gemini CLI, …) are not bundled — install the ones you use, or install them from the app's settings.
           releaseDraft: true
-          prerelease: false
+          prerelease: ${{ contains(env.TAG, '-') }}
+          # 앱의 업데이트 확인이 읽는 latest.json (releases/latest/download/latest.json) 을 함께 올린다.
+          includeUpdaterJson: true
           args: ${{ matrix.args }}
 
   publish:
     needs: app
     runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    defaults:
+      run:
+        # 명시하면 bash -eo pipefail 로 돈다 — 파이프 중간 실패도 멈추게.
+        shell: bash
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      # 플랫폼별 작업이 같은 latest.json 을 받아 고쳐 올리므로, 거의 동시에 끝나면 한쪽 항목이 빠질 수 있다.
+      # 빠진 채로 공개하면 그 플랫폼은 업데이트를 못 받는다 → 공개 전에 확인하고, 빠졌으면 멈춘다
+      # (빠진 플랫폼의 app 작업만 다시 돌리면 채워진다).
+      - name: Check latest.json covers every platform
+        run: |
+          gh release download "$TAG" --pattern latest.json --output latest.json --clobber
+          jq -e '.platforms | has("windows-x86_64") and has("darwin-aarch64") and has("darwin-x86_64") and has("linux-x86_64")' latest.json \
+            || { echo "::error::latest.json is missing a platform:"; jq '.platforms | keys' latest.json; exit 1; }
+      # 설치된 앱은 tauri.conf.json 의 공개 키로 업데이트 서명을 확인한다. 비밀 키가 그 짝이 아니면
+      # 이번 릴리스는 멀쩡해 보여도 다음 업데이트부터 모두 실패한다 → 공개 전에 key id 를 맞춰 본다.
+      - name: Check update signatures match the app's public key
+        run: |
+          key_id() { sed -n 2p | base64 -d | od -An -tx1 -j2 -N8 | tr -d ' \n'; }
+          want=$(jq -r .plugins.updater.pubkey src-tauri/tauri.conf.json | base64 -d | key_id)
+          [ -n "$want" ] || { echo "::error::no updater pubkey in tauri.conf.json"; exit 1; }
+          for p in $(jq -r '.platforms | keys[]' latest.json); do
+            got=$(jq -r --arg p "$p" '.platforms[$p].signature' latest.json | base64 -d | key_id)
+            [ "$got" = "$want" ] || { echo "::error::$p is signed by key '$got' but the app trusts '$want'"; exit 1; }
+          done
+          echo "all platforms signed by $want"
+      # 앱의 업데이트 창은 latest.json 의 notes 를 보여 준다 — 설치 안내 대신 변경 내역이 보이게,
+      # 주석 태그(git tag -a)의 메시지를 notes 와 릴리스 본문 맨 위에 넣는다. 가벼운 태그면 notes 를 비운다.
+      - name: Use the tag message as release notes
+        run: |
+          git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          notes=""
+          if [ "$(git cat-file -t "refs/tags/$TAG")" = tag ]; then
+            # 메시지에서 서명(PGP·SSH·X.509)만 뗀다 — subject 는 첫 문단을 한 줄로 합쳐 버리므로 쓰지 않는다.
+            full=$(git tag -l --format='%(contents)' "$TAG")
+            sig=$(git tag -l --format='%(contents:signature)' "$TAG")
+            notes=${full%"$sig"}
+          fi
+          jq --arg n "$notes" '.notes = $n' latest.json > latest.new
+          mv latest.new latest.json
+          gh release upload "$TAG" latest.json --clobber
+          body=$(gh release view "$TAG" --json body -q .body)
+          guide="<!-- install -->${body#*<!-- install -->}"
+          if [ -n "$notes" ]; then printf '%s\n\n---\n\n%s\n' "$notes" "$guide"; else printf '%s\n' "$guide"; fi > body.md
+          gh release edit "$TAG" --notes-file body.md
+      # 앱은 releases/latest 의 latest.json 을 본다 — 예전 태그를 다시 빌드해도 최신 표시를 빼앗지 않게,
+      # 공개된 릴리스 중 가장 높은 버전일 때만 latest 로 둔다.
       - name: Publish the draft release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release edit "$TAG" --draft=false --latest
+        run: |
+          # 목록 조회가 실패하면 여기서 멈춘다 (실패를 "더 높은 버전 없음"으로 읽지 않게).
+          published=$(gh release list --exclude-drafts --exclude-pre-releases --limit 100 --json tagName -q '.[].tagName')
+          # 시험판 태그(v1.2.3-rc1)는 비교에서 뺀다 — sort -V 는 v1.2.3-rc1 을 v1.2.3 보다 높게 본다.
+          newest=$(printf '%s\n%s\n' "$published" "$TAG" | grep -v -- '-' | sed '/^$/d' | sort -V | tail -1 || true)
+          if [ "$newest" = "$TAG" ]; then latest=--latest; else latest=--latest=false; fi
+          # v1.2.3-rc1 같은 시험판 태그는 최신 표시를 가져가지 않는다.
+          case "$TAG" in *-*) latest=--latest=false ;; esac
+          echo "newest=$newest → $latest"
+          gh release edit "$TAG" --draft=false "$latest"

@@ -8,7 +8,9 @@
  * 나머지는 공식 문서 기준 플래그라 버전에 따라 다를 수 있다 — 설정의 '추가 인자'나 커스텀 에이전트로 보정한다.
  */
 import type { Permission } from "./tools";
+import { t, type MessageKey } from "./i18n";
 import { dirFlags } from "./projects";
+import { utf8Length } from "./text";
 
 export type ParserKind = "claude" | "codex" | "gemini" | "text";
 
@@ -80,18 +82,86 @@ export interface CustomAgent {
   envKeys?: string;
 }
 
-const key = (name: string, label: string, hint?: string): EnvSpec => ({ name, label, secret: true, hint });
+/** 이름·설명은 읽을 때마다 지금 화면 언어로 옮긴다 (언어를 바꾸면 바로 따라간다). */
+function envSpec(name: string, secret: boolean, label: () => string, hint?: () => string): EnvSpec {
+  const spec = { name, secret } as EnvSpec;
+  Object.defineProperty(spec, "label", { get: label, enumerable: true });
+  if (hint) Object.defineProperty(spec, "hint", { get: hint, enumerable: true });
+  return spec;
+}
+/** `{brand} API 키` 형태의 비밀 값. */
+const key = (name: string, brand: string, hint?: MessageKey): EnvSpec =>
+  envSpec(name, true, () => t("env.apiKey", { name: brand }), hint && (() => t(hint)));
+/** 이름이 문구 키인 비밀 값. */
+const keyOf = (name: string, label: MessageKey, hint?: MessageKey): EnvSpec =>
+  envSpec(name, true, () => t(label), hint && (() => t(hint)));
+/** 비밀이 아닌 설정 값 — 설명은 예시 값. */
+const plain = (name: string, label: MessageKey, example: string): EnvSpec =>
+  envSpec(
+    name,
+    false,
+    () => t(label),
+    () => t("env.example", { value: example }),
+  );
+
 export const ENV = {
-  anthropic: key("ANTHROPIC_API_KEY", "Anthropic API 키"),
-  openai: key("OPENAI_API_KEY", "OpenAI API 키"),
-  gemini: key("GEMINI_API_KEY", "Gemini API 키", "Google AI Studio 에서 발급"),
+  anthropic: key("ANTHROPIC_API_KEY", "Anthropic"),
+  openai: key("OPENAI_API_KEY", "OpenAI"),
+  gemini: key("GEMINI_API_KEY", "Gemini", "env.geminiHint"),
 };
 
 const npm = (pkg: string): InstallSpec => ({ windows: `npm install -g ${pkg}`, unix: `npm install -g ${pkg}` });
 
 /** 프롬프트를 인자로 넘기는 에이전트용: 옵션 뒤, 맨 끝에 프롬프트. */
-const withPrompt = (args: string[], o: BuildOpts): BuiltRun => ({ args: [...args, ...o.extraArgs, o.prompt], stdin: null });
+const withPrompt = (args: string[], o: BuildOpts): BuiltRun => ({
+  args: [...args, ...o.extraArgs, o.prompt],
+  stdin: null,
+});
 const viaStdin = (args: string[], o: BuildOpts): BuiltRun => ({ args: [...args, ...o.extraArgs], stdin: o.prompt });
+
+/** 질문을 stdin 이 아니라 명령줄 인자로 받는 에이전트인지. */
+export function promptViaArgs(def: AgentDef): boolean {
+  return def.build({ prompt: "probe", sessionId: null, model: null, permission: "safe", extraArgs: [] }).stdin === null;
+}
+
+/**
+ * 명령줄 인자로 보낼 수 있는 질문 길이 (promptCost 의 단위 — Windows 는 글자, 그 밖은 UTF-8 바이트).
+ * npm 으로 깐 CLI 는 Windows 에서 cmd.exe 를 거쳐 실행돼 명령줄 전체가 8191자를 넘을 수 없다 — 실행 파일 경로·
+ * 다른 인자·폴더 안내 몫을 빼고 7000자로 잡는다. Linux 는 인자 하나가 131072바이트(MAX_ARG_STRLEN)를 넘을 수 없어
+ * 여유를 두고 120,000바이트로 잡는다 (macOS 는 인자 전체 합의 제한만 있고 이보다 넉넉하다).
+ * stdin 으로 받는 에이전트는 제한 없음(null).
+ */
+export function promptLimit(def: AgentDef, platform: string): number | null {
+  if (!promptViaArgs(def)) return null;
+  return platform === "windows" ? 7000 : 120_000;
+}
+
+/** promptLimit·promptCost 의 단위가 바이트인 플랫폼인지 (알림 문구를 고를 때). */
+export const promptCostInBytes = (platform: string) => platform !== "windows";
+
+/**
+ * 질문 인자가 명령줄에서 차지하는 길이 (promptLimit 과 견줄 값).
+ * Windows 에서 .cmd/.bat 로 띄우는 CLI 는 Rust 표준 라이브러리가 인자를 cmd.exe 용으로 바꿔 적는다
+ * (std `make_bat_command_line`): 앞뒤 따옴표, `"` → `""`(바로 앞 `\` 도 두 배로), `%` → `%%cd:~,%`,
+ * 끝의 `\` 두 배. 어느 실행 파일로 뜰지 미리 알 수 없으니 Windows 에서는 늘 바뀐 길이(UTF-16 글자)로 센다.
+ * 그 밖에서는 커널이 인자를 바이트로 재므로 UTF-8 바이트 수 (한글은 한 글자에 3바이트).
+ */
+export function promptCost(prompt: string, platform: string): number {
+  if (promptCostInBytes(platform)) return utf8Length(prompt);
+  let n = prompt.length + 2;
+  let slashes = 0;
+  for (let i = 0; i < prompt.length; i++) {
+    const c = prompt.charCodeAt(i);
+    if (c === 0x5c) {
+      slashes++;
+      continue;
+    }
+    if (c === 0x22) n += slashes + 1;
+    else if (c === 0x25) n += 7;
+    slashes = 0;
+  }
+  return n + slashes;
+}
 const opt = (cond: unknown, ...items: string[]) => (cond ? items : []);
 
 export const PRESETS: AgentDef[] = [
@@ -108,7 +178,7 @@ export const PRESETS: AgentDef[] = [
     modelHint: "sonnet, opus",
     install: npm("@anthropic-ai/claude-code"),
     homepage: "https://docs.anthropic.com/en/docs/claude-code",
-    env: [{ ...ENV.anthropic, hint: "설정하면 Claude 구독 대신 API 사용량으로 과금됩니다" }],
+    env: [key("ANTHROPIC_API_KEY", "Anthropic", "env.claudeHint")],
     addDirFlag: "--add-dir",
     build: (o) =>
       viaStdin(
@@ -140,7 +210,7 @@ export const PRESETS: AgentDef[] = [
     modelHint: "gpt-5-codex",
     install: npm("@openai/codex"),
     homepage: "https://github.com/openai/codex",
-    env: [key("CODEX_API_KEY", "Codex(OpenAI) API 키", "codex exec 용. 비워 두면 codex login 상태를 씁니다")],
+    env: [keyOf("CODEX_API_KEY", "env.codexLabel", "env.codexHint")],
     addDirFlag: "--add-dir",
     // exec 옵션은 반드시 `resume` 서브커맨드보다 앞. 프롬프트는 `-` 로 stdin.
     build: (o) => ({
@@ -201,9 +271,9 @@ export const PRESETS: AgentDef[] = [
     install: npm("@qwen-code/qwen-code@latest"),
     homepage: "https://github.com/QwenLM/qwen-code",
     env: [
-      { ...ENV.openai, hint: "저장하면 --auth-type openai 로 실행합니다 (OAuth 대신)" },
-      { name: "OPENAI_BASE_URL", label: "OpenAI 호환 엔드포인트", secret: false, hint: "예: https://dashscope-intl.aliyuncs.com/compatible-mode/v1" },
-      { name: "OPENAI_MODEL", label: "모델 이름", secret: false, hint: "예: qwen3-coder-plus" },
+      key("OPENAI_API_KEY", "OpenAI", "env.qwenHint"),
+      plain("OPENAI_BASE_URL", "env.baseUrl", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"),
+      plain("OPENAI_MODEL", "env.model", "qwen3-coder-plus"),
     ],
     addDirFlag: "--include-directories",
     build: (o) =>
@@ -234,7 +304,7 @@ export const PRESETS: AgentDef[] = [
     modelHint: "gpt-5, sonnet-4.5",
     install: { unix: "curl https://cursor.com/install -fsS | bash" },
     homepage: "https://cursor.com/cli",
-    env: [key("CURSOR_API_KEY", "Cursor API 키")],
+    env: [key("CURSOR_API_KEY", "Cursor")],
     build: (o) =>
       withPrompt(
         [
@@ -260,7 +330,7 @@ export const PRESETS: AgentDef[] = [
     modelHint: "claude-sonnet-4.5, gpt-5",
     install: npm("@github/copilot"),
     homepage: "https://github.com/github/copilot-cli",
-    env: [key("GH_TOKEN", "GitHub 토큰", "Copilot Requests 권한이 있는 fine-grained 토큰")],
+    env: [keyOf("GH_TOKEN", "env.githubToken", "env.githubHint")],
     build: (o) => ({
       args: [
         ...opt(o.model, "--model", o.model!),
@@ -299,7 +369,7 @@ export const PRESETS: AgentDef[] = [
     resume: false,
     install: npm("@sourcegraph/amp"),
     homepage: "https://ampcode.com",
-    env: [key("AMP_API_KEY", "Amp API 키")],
+    env: [key("AMP_API_KEY", "Amp")],
     build: (o) => viaStdin(["-x", "--stream-json", ...opt(o.permission === "full", "--dangerously-allow-all")], o),
   },
   {
@@ -327,7 +397,7 @@ export const PRESETS: AgentDef[] = [
     resume: false,
     install: npm("@augmentcode/auggie"),
     homepage: "https://docs.augmentcode.com/cli/overview",
-    env: [key("AUGMENT_SESSION_AUTH", "Augment 세션 토큰", "auggie tokens print 로 확인")],
+    env: [keyOf("AUGMENT_SESSION_AUTH", "env.augmentToken", "env.augmentHint")],
     build: (o) => withPrompt(["--print", ...opt(o.model, "--model", o.model!)], o),
   },
   {
@@ -357,7 +427,7 @@ export const PRESETS: AgentDef[] = [
     resume: false,
     install: npm("@factory/cli"),
     homepage: "https://docs.factory.ai/cli",
-    env: [key("FACTORY_API_KEY", "Factory API 키")],
+    env: [key("FACTORY_API_KEY", "Factory")],
     build: (o) =>
       withPrompt(
         [
@@ -380,7 +450,7 @@ export const PRESETS: AgentDef[] = [
     resume: false,
     install: npm("@continuedev/cli"),
     homepage: "https://docs.continue.dev/guides/cli",
-    env: [key("CONTINUE_API_KEY", "Continue API 키")],
+    env: [key("CONTINUE_API_KEY", "Continue")],
     build: (o) => ({ args: [...o.extraArgs, "-p", o.prompt], stdin: null }),
   },
   {
@@ -394,7 +464,7 @@ export const PRESETS: AgentDef[] = [
     resume: false,
     install: npm("@vibe-kit/grok-cli"),
     homepage: "https://github.com/superagent-ai/grok-cli",
-    env: [key("GROK_API_KEY", "xAI(Grok) API 키")],
+    env: [key("GROK_API_KEY", "xAI (Grok)")],
     build: (o) => ({ args: [...opt(o.model, "-m", o.model!), ...o.extraArgs, "-p", o.prompt], stdin: null }),
   },
   {
@@ -433,7 +503,9 @@ export const PRESETS: AgentDef[] = [
     program: "goose",
     parser: "text",
     resume: false,
-    install: { unix: "curl -fsSL https://github.com/block/goose/releases/download/stable/download_cli.sh | CONFIGURE=false bash" },
+    install: {
+      unix: "curl -fsSL https://github.com/block/goose/releases/download/stable/download_cli.sh | CONFIGURE=false bash",
+    },
     homepage: "https://block.github.io/goose",
     env: [ENV.anthropic, ENV.openai, ENV.gemini],
     build: (o) => ({ args: ["run", ...o.extraArgs, "-t", o.prompt], stdin: null }),
@@ -457,7 +529,7 @@ export function splitArgs(text: string): string[] {
 /** 이름 앞 두 글자 (공백·기호 제외). */
 export const monogram = (name: string) => {
   const letters = name.replace(/[^\p{L}\p{N}]/gu, "");
-  return (letters.slice(0, 1).toUpperCase() + letters.slice(1, 2).toLowerCase()) || "?";
+  return letters.slice(0, 1).toUpperCase() + letters.slice(1, 2).toLowerCase() || "?";
 };
 
 export function customToDef(c: CustomAgent): AgentDef {
@@ -465,7 +537,7 @@ export function customToDef(c: CustomAgent): AgentDef {
     id: c.id,
     name: c.name || c.program,
     mono: monogram(c.name || c.program),
-    vendor: "커스텀",
+    vendor: t("agents.custom"),
     color: c.color,
     program: c.program,
     parser: c.parser,

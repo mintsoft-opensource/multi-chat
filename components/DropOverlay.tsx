@@ -4,13 +4,13 @@ import { useEffect, useState } from "react";
 import clsx from "clsx";
 import { FolderInput, FolderPlus } from "lucide-react";
 import { onDropPaths, resolveFolders } from "@/lib/bridge";
+import { t as tr, tn, useT } from "@/lib/i18n";
 import { useApp } from "@/lib/store";
 
 type Zone = "open" | "add";
 
 const zoneAt = (x: number, y: number): Zone | null =>
-  (document.elementFromPoint(x, y)?.closest("[data-drop-zone]")?.getAttribute("data-drop-zone") as Zone | null) ??
-  null;
+  (document.elementFromPoint(x, y)?.closest("[data-drop-zone]")?.getAttribute("data-drop-zone") as Zone | null) ?? null;
 
 /**
  * 폴더를 창에 끌어다 놓으면 뜨는 두 갈래 영역.
@@ -18,6 +18,7 @@ const zoneAt = (x: number, y: number): Zone | null =>
  * 답변 화면과 같은 문법이다: 한 면을 무채색 선 하나로 나눈 두 칸이고, 포인터가 올라간 칸만 밝아진다.
  */
 export function DropOverlay() {
+  const t = useT();
   const active = useApp((s) => s.projects.find((p) => p.id === s.activeProject));
   const [drag, setDrag] = useState<{ count?: number; zone: Zone | null } | null>(null);
 
@@ -42,9 +43,9 @@ export function DropOverlay() {
       try {
         dirs = await resolveFolders(e.paths);
       } catch (err) {
-        return fail(`끌어다 놓은 폴더를 확인하지 못했습니다: ${String(err)}`);
+        return fail(tr("drop.checkFailed", { error: String(err) }));
       }
-      if (!dirs.length) return fail("끌어다 놓은 항목에서 폴더를 찾지 못했습니다");
+      if (!dirs.length) return fail(tr("drop.noFolder"));
       const hasActive = projects.some((p) => p.id === activeProject);
       openFolders(dirs, zone === "add" && hasActive ? "add" : "open");
     }).then((u) => (alive ? (off = u) : u()));
@@ -60,16 +61,16 @@ export function DropOverlay() {
     {
       id: "open",
       icon: <FolderPlus />,
-      title: "새 프로젝트로 열기",
-      desc: "작업 폴더를 이 폴더로 바꿉니다. 여러 개를 놓으면 첫 폴더가 작업 폴더가 됩니다. 지금 대화는 원래 프로젝트에 보관됩니다.",
+      title: t("drop.newProject"),
+      desc: t("drop.newProjectDesc"),
     },
     ...(active
       ? [
           {
             id: "add" as const,
             icon: <FolderInput />,
-            title: `‘${active.name}’에 폴더 추가`,
-            desc: "작업 폴더는 그대로 두고 에이전트가 함께 쓰는 폴더로 넣습니다. 편집 허용 이상이면 이 폴더의 파일도 고칠 수 있습니다. 대화와 세션은 그대로 이어집니다.",
+            title: t("drop.addTo", { name: active.name }),
+            desc: t("drop.addToDesc"),
           },
         ]
       : []),
@@ -103,9 +104,11 @@ export function DropOverlay() {
             {/* 놓을 자리 표시 — 전송 버튼과 같은 흰 막대. 자리는 늘 차지해서 칸을 옮겨도 글이 움직이지 않는다. */}
             <p className={clsx("mt-7 flex h-8 items-center gap-3 text-[13px]", !on && "invisible")}>
               <span className="inline-flex h-8 items-center rounded-md bg-fg px-3 font-semibold text-chassis">
-                여기에 놓으세요
+                {t("drop.dropHere")}
               </span>
-              {drag.count && drag.count > 1 ? <span className="text-fg-2 tabular-nums">항목 {drag.count}개</span> : null}
+              {drag.count && drag.count > 1 ? (
+                <span className="text-fg-2 tabular-nums">{tn("drop.items", drag.count)}</span>
+              ) : null}
             </p>
           </div>
         );

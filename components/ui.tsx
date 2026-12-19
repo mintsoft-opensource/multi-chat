@@ -6,9 +6,31 @@ import {
   useRef,
   type ButtonHTMLAttributes,
   type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from "react";
 import clsx from "clsx";
+
+const STEP: Record<string, number> = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 };
+
+/**
+ * 라디오 묶음·메뉴의 방향키 이동: 묶음(currentTarget) 안에서 selector 에 맞는 쓸 수 있는 항목 사이를 옮긴다.
+ * 위·아래·왼쪽·오른쪽 화살표는 다음·앞 항목(끝에서는 처음으로), Home·End 는 처음·끝.
+ * select 면 옮긴 항목을 바로 고른다 (라디오 묶음 — 고른 항목만 Tab 으로 들어오는 roving tabindex 와 함께 쓴다).
+ */
+export function rovingKeyDown(e: ReactKeyboardEvent<HTMLElement>, selector: string, select = false) {
+  const items = [...e.currentTarget.querySelectorAll<HTMLButtonElement>(selector)].filter((el) => !el.disabled);
+  if (!items.length) return;
+  const at = items.indexOf(document.activeElement as HTMLButtonElement);
+  let next: number;
+  if (e.key === "Home") next = 0;
+  else if (e.key === "End") next = items.length - 1;
+  else if (e.key in STEP) next = at < 0 ? 0 : (at + STEP[e.key] + items.length) % items.length;
+  else return;
+  e.preventDefault();
+  items[next].focus();
+  if (select && next !== at) items[next].click();
+}
 
 /** `--agent` 를 주입해 하위에서 `bg-(--agent)` 등으로 쓴다. */
 export const agentVars = (color: string) => ({ "--agent": color }) as CSSProperties;
@@ -129,13 +151,19 @@ export function Segmented<T extends string>({
   options: { value: T; label: ReactNode; title?: string }[];
 }) {
   return (
-    <div role="radiogroup" aria-label={label} className="flex shrink-0 rounded-md bg-raised p-0.5">
+    <div
+      role="radiogroup"
+      aria-label={label}
+      onKeyDown={(e) => rovingKeyDown(e, '[role="radio"]', true)}
+      className="flex shrink-0 rounded-md bg-raised p-0.5"
+    >
       {options.map((o) => (
         <button
           key={o.value}
           type="button"
           role="radio"
           aria-checked={value === o.value}
+          tabIndex={value === o.value ? 0 : -1}
           title={o.title}
           onClick={() => onChange(o.value)}
           className={clsx(
@@ -190,7 +218,15 @@ export function Switch({
   );
 }
 
-export function Badge({ tone = "neutral", children, title }: { tone?: "neutral" | "warn"; children: ReactNode; title?: string }) {
+export function Badge({
+  tone = "neutral",
+  children,
+  title,
+}: {
+  tone?: "neutral" | "warn";
+  children: ReactNode;
+  title?: string;
+}) {
   return (
     <span
       title={title}

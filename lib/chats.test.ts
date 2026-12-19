@@ -135,6 +135,60 @@ describe("대화 파일 형식", () => {
     expect(projectChats(list, "p").map((c) => c.id)).toEqual(["c", "a"]);
   });
 
+  it("'좋은 답' 표시는 저장하고 다시 읽어도 남는다", () => {
+    const round = { id: "r1", seq: 1, prompt: "q", agentIds: ["claude", "codex"], startedAt: 10 };
+    const body = serializeChat(
+      {
+        conversations: { claude: { sessionId: null, turns: [turn("t1", { roundId: "r1" })] } },
+        rounds: [
+          { ...round, best: "claude" },
+          { ...round, id: "r2", seq: 2 },
+        ],
+        roundSeq: 2,
+      },
+      null,
+    );
+    expect(JSON.parse(body).rounds[0].best).toBe("claude");
+    const back = parseChat(body, opts(null)).rounds;
+    expect(back[0]).toEqual({ ...round, best: "claude" });
+    // 표시하지 않은 질문에는 키 자체가 없다
+    expect(back[1]).toEqual({ ...round, id: "r2", seq: 2 });
+    expect("best" in back[1]).toBe(false);
+  });
+
+  it("'좋은 답'이 없는 예전 파일(format 1)도 그대로 읽힌다", () => {
+    const old = JSON.stringify({
+      format: 1,
+      savedAt: 1,
+      cwd: null,
+      conversations: { claude: { sessionId: null, turns: [turn("t1", { roundId: "r1" })] } },
+      rounds: [{ id: "r1", seq: 1, prompt: "q", agentIds: ["claude"], startedAt: 10 }],
+      roundSeq: 1,
+    });
+    const back = parseChat(old, opts(null));
+    expect(back.rounds).toEqual([{ id: "r1", seq: 1, prompt: "q", agentIds: ["claude"], startedAt: 10 }]);
+    expect(back.conversations.claude.turns).toHaveLength(1);
+  });
+
+  it("지금 없는 에이전트 · 그 질문을 받지 않은 에이전트 · 잘못된 값의 '좋은 답' 표시는 뺀다", () => {
+    const round = { id: "r1", seq: 1, prompt: "q", agentIds: ["claude", "gone"], startedAt: 10 };
+    const body = JSON.stringify({
+      format: 1,
+      conversations: {},
+      rounds: [
+        { ...round, best: "gone" }, // 지운 에이전트
+        { ...round, id: "r2", best: "codex" }, // 이 질문을 받지 않았다
+        { ...round, id: "r3", best: 7 }, // 문자열이 아니다
+        { ...round, id: "r4", best: "claude" },
+      ],
+    });
+    const back = parseChat(body, opts(null)).rounds;
+    expect(back.map((r) => r.best)).toEqual([undefined, undefined, undefined, "claude"]);
+    expect(back.slice(0, 3).every((r) => !("best" in r))).toBe(true);
+    // 나머지 정보는 그대로다
+    expect(back[0]).toEqual(round);
+  });
+
   it("본문 없이 중지된 턴은 원본 출력을 남긴다 (그게 유일한 내용)", () => {
     const stopped = turn("t1", { status: "cancelled", text: "", raw: ["JSON 이 아닌 줄"] });
     const body = serializeChat(

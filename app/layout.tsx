@@ -5,12 +5,13 @@ import "./globals.css";
 
 export const metadata: Metadata = {
   title: "Multi Chat",
-  description: "여러 AI 코딩 CLI 에 한 번에 질문하기",
+  description: "Ask several AI coding CLIs at once",
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="ko">
+    // 화면 언어는 앱이 뜬 뒤 설정에 맞춰 바꾼다 (lib/i18n setLocale) — 정적 HTML 의 값과 달라도 경고하지 않게.
+    <html lang="ko" suppressHydrationWarning>
       <body>{children}</body>
     </html>
   );

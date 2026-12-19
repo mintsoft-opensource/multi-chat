@@ -10,8 +10,9 @@
  * 4. 틀(chassis) = 사이드바 · 상단 바 · 전송창 받침. 답변 면(screen)을 왼쪽과 위에서 감싼다.
  */
 @theme {
-  --font-sans: "Pretendard Variable", Pretendard, "Segoe UI Variable", "Segoe UI", "Malgun Gothic",
-    "Apple SD Gothic Neo", system-ui, sans-serif;
+  --font-sans:
+    "Pretendard Variable", Pretendard, "Segoe UI Variable", "Segoe UI", "Malgun Gothic", "Apple SD Gothic Neo",
+    system-ui, sans-serif;
   --font-mono: "JetBrains Mono", "Cascadia Code", "D2Coding", Consolas, ui-monospace, monospace;
 
   --color-chassis: #141518; /* 사이드바 · 상단 바 · 전송창 받침 */
@@ -81,9 +82,12 @@ body {
   animation: var(--animate-tip);
 }
 
-/* 오류 — 색만이 아니라 형태로도 구분 */
+/* 끝까지 답하지 못한 것은 빗금 — 색만이 아니라 형태로도 구분한다. 붉은 빗금 = 오류, 회색 빗금 = 중지 */
 .danger-hatch {
   background-image: repeating-linear-gradient(45deg, var(--color-danger) 0 2px, transparent 2px 4px);
+}
+.muted-hatch {
+  background-image: repeating-linear-gradient(45deg, var(--color-fg-3) 0 2px, transparent 2px 4px);
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -4,6 +4,7 @@ import { useEffect, useRef, type ReactNode } from "react";
 import { CircleCheck, CircleX, ExternalLink, LoaderCircle, TriangleAlert } from "lucide-react";
 import { installCommand } from "@/lib/agents";
 import { openExternal } from "@/lib/bridge";
+import { rich, t as tr, useT } from "@/lib/i18n";
 import { findAgent, useApp } from "@/lib/store";
 import { useNow } from "@/lib/useNow";
 import { BROADCAST_INPUT_ID } from "./Composer";
@@ -15,26 +16,31 @@ const mmss = (ms: number) => {
   return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
 };
 
+/** 설치 출력에서 흔한 실패를 알아본다. 한국어 Windows 의 오류 문구("권한", "인식되지" 등)도 함께 찾는다. */
 function hintFor(log: string[]): string | null {
   const text = log.join("\n");
-  if (/EACCES|EPERM|permission denied|access is denied|권한/i.test(text))
-    return "권한 오류입니다. 관리자 권한 터미널에서 같은 명령을 실행하거나, npm 전역 경로를 사용자 폴더로 바꾸세요.";
-  if (/(npm|node|pip|curl)\S*.*(not (found|recognized)|인식되지|찾을 수 없)/i.test(text) || /is not recognized/i.test(text))
-    return "설치 도구(npm 등)를 찾지 못했습니다. Node.js(https://nodejs.org)를 먼저 설치하고 앱을 다시 시작하세요.";
-  if (/ETIMEDOUT|ENOTFOUND|ECONNRESET|network/i.test(text)) return "네트워크 오류입니다. 연결·프록시 설정을 확인하고 다시 시도하세요.";
+  if (/EACCES|EPERM|permission denied|access is denied|권한/i.test(text)) return tr("install.hintPerm");
+  if (
+    /(npm|node|pip|curl)\S*.*(not (found|recognized)|인식되지|찾을 수 없)/i.test(text) ||
+    /is not recognized/i.test(text)
+  )
+    return tr("install.hintTool");
+  if (/ETIMEDOUT|ENOTFOUND|ECONNRESET|network/i.test(text)) return tr("install.hintNet");
   return null;
 }
 
 function CommandBlock({ command }: { command: string }) {
+  const t = useT();
   return (
     <div className="flex items-start gap-2 rounded-lg bg-chassis py-2 pr-1.5 pl-3">
       <code className="min-w-0 flex-1 py-0.5 font-mono text-[12.5px] leading-5 break-all text-fg">{command}</code>
-      <CopyButton text={command} label="명령 복사" />
+      <CopyButton text={command} label={t("install.copyCmd")} />
     </div>
   );
 }
 
 function LiveLog({ log }: { log: string[] }) {
+  const t = useT();
   const ref = useRef<HTMLPreElement>(null);
   useEffect(() => {
     const el = ref.current;
@@ -46,12 +52,13 @@ function LiveLog({ log }: { log: string[] }) {
       aria-live="polite"
       className="h-64 overflow-auto rounded-lg bg-chassis p-3 font-mono text-[12px] leading-5 whitespace-pre-wrap break-all text-fg-2"
     >
-      {log.length ? log.join("\n") : "출력을 기다리는 중…"}
+      {log.length ? log.join("\n") : t("install.waiting")}
     </pre>
   );
 }
 
 export function InstallDialog() {
+  const t = useT();
   const id = useApp((s) => s.installDialog);
   const custom = useApp((s) => s.settings.custom);
   const platform = useApp((s) => s.platform);
@@ -74,6 +81,8 @@ export function InstallDialog() {
     store.openSettings("agents", id);
   };
   const homepage = def.homepage;
+  // 되살린 설치는 받아 둔 출력이 없다 — 빈 로그 상자("출력을 기다리는 중")를 보여 주지 않는다.
+  const log = install && !(install.restored && !install.log.length) ? <LiveLog log={install.log} /> : null;
 
   let body: ReactNode;
   let actions: ReactNode;
@@ -81,41 +90,63 @@ export function InstallDialog() {
   if (!install) {
     body = command ? (
       <>
-        <p className="text-[13px] text-fg-2">아래 명령을 이 PC에서 실행합니다.</p>
+        <p className="text-[13px] text-fg-2">{t("install.willRun")}</p>
         <CommandBlock command={command} />
         {!def.verified && (
           <p className="flex gap-1.5 text-xs leading-5 text-warn">
             <TriangleAlert className="mt-0.5 size-3.5 shrink-0" />
-            미검증 프리셋입니다. 설치 후 출력 형식이 버전에 따라 다를 수 있습니다.
+            {t("install.unverified")}
           </p>
         )}
       </>
     ) : (
-      <p className="text-[13px] leading-5 text-fg-2">
-        이 운영체제용 자동 설치 명령이 없습니다. 홈페이지 안내대로 설치한 뒤 설정에서 다시 찾거나, 실행 파일 경로를 직접
-        지정하세요.
-      </p>
+      <p className="text-[13px] leading-5 text-fg-2">{t("install.noCommand")}</p>
     );
     actions = command ? (
       <>
         <Button variant="ghost" onClick={close}>
-          취소
+          {t("common.cancel")}
         </Button>
         <Button variant="primary" onClick={() => void store.install(id)} data-autofocus>
-          설치 실행
+          {t("install.run")}
         </Button>
       </>
     ) : (
       <>
         <Button variant="ghost" onClick={choosePath}>
-          경로 직접 지정
+          {t("install.setPath")}
         </Button>
         {homepage && (
           <Button variant="primary" onClick={() => void openExternal(homepage)} data-autofocus>
             <ExternalLink className="size-3.5" />
-            홈페이지 열기
+            {t("install.openHome")}
           </Button>
         )}
+      </>
+    );
+  } else if (install.status === "running" && install.restored) {
+    // 이 화면이 다시 그려지기 전에 시작한 설치 — 출력은 이어 받지 못하지만, 실행 id 를 알면 중지할 수 있다.
+    body = (
+      <>
+        <p className="flex items-center gap-2 text-[13px] text-fg">
+          <LoaderCircle aria-hidden className="size-4 animate-spin text-fg-2" />
+          {t("install.installing")}
+        </p>
+        <CommandBlock command={install.command} />
+        <p className="text-[13px] leading-5 break-keep text-fg-2">{t("install.restored")}</p>
+      </>
+    );
+    actions = (
+      <>
+        {install.runId && (
+          // 이어 받은 설치는 종료 알림이 오지 않는다 — 진행 중 목록에서 사라질 때까지 '중지하는 중'.
+          <Button variant="danger" disabled={install.cancelling} onClick={() => store.cancelInstall(id)}>
+            {install.cancelling ? t("install.stopping") : t("panel.stop")}
+          </Button>
+        )}
+        <Button variant="primary" onClick={() => store.openInstall(null)} data-autofocus>
+          {t("install.closeWait")}
+        </Button>
       </>
     );
   } else if (install.status === "running") {
@@ -124,21 +155,21 @@ export function InstallDialog() {
         <div className="flex items-center justify-between text-[13px]">
           <span className="flex items-center gap-2 text-fg">
             <LoaderCircle aria-hidden className="size-4 animate-spin text-fg-2" />
-            설치 중
+            {t("install.installing")}
           </span>
           <span className="text-fg-3 tabular-nums">{mmss(now - install.startedAt)}</span>
         </div>
         <LiveLog log={install.log} />
-        <p className="text-xs text-fg-3">창을 닫아도 설치는 계속됩니다. 전송창의 에이전트 줄에서 진행 상태를 볼 수 있습니다.</p>
+        <p className="text-xs leading-[18px] break-keep text-fg-3">{t("install.bgNote")}</p>
       </>
     );
     actions = (
       <>
         <Button variant="danger" onClick={() => store.cancelInstall(id)}>
-          중지
+          {t("panel.stop")}
         </Button>
         <Button variant="primary" onClick={() => store.openInstall(null)} data-autofocus>
-          백그라운드로
+          {t("install.background")}
         </Button>
       </>
     );
@@ -148,17 +179,19 @@ export function InstallDialog() {
         <p className="flex items-start gap-2 text-[13px] leading-5 text-fg">
           <CircleCheck className="mt-0.5 size-4 shrink-0 text-ok" />
           <span>
-            설치 완료: <code className="font-mono text-[12.5px]">{def.program}</code> {status?.version ?? ""} 감지됨.
-            받는 에이전트에 추가했습니다.
+            {rich("install.done", {
+              program: <code className="font-mono text-[12.5px]">{def.program}</code>,
+              version: status?.version ?? "",
+            })}
           </span>
         </p>
-        <LiveLog log={install.log} />
+        {log}
       </>
     );
     actions = (
       <>
         <Button variant="ghost" onClick={close}>
-          닫기
+          {t("common.close")}
         </Button>
         <Button
           variant="primary"
@@ -168,7 +201,7 @@ export function InstallDialog() {
             window.setTimeout(() => document.getElementById(BROADCAST_INPUT_ID)?.focus(), 0);
           }}
         >
-          바로 질문하기
+          {t("install.askNow")}
         </Button>
       </>
     );
@@ -177,15 +210,15 @@ export function InstallDialog() {
       <>
         <p className="flex items-start gap-2 text-[13px] leading-5 text-warn">
           <TriangleAlert className="mt-0.5 size-4 shrink-0" />
-          설치는 끝났지만 실행 파일을 찾지 못했습니다. PATH 반영에 새 터미널(앱 재시작)이 필요할 수 있습니다.
+          {t("install.missing")}
         </p>
-        <LiveLog log={install.log} />
+        {log}
       </>
     );
     actions = (
       <>
         <Button variant="ghost" onClick={choosePath}>
-          경로 지정
+          {t("install.setPathShort")}
         </Button>
         <Button
           variant="primary"
@@ -199,7 +232,7 @@ export function InstallDialog() {
             }
           }}
         >
-          다시 찾기
+          {t("stage.redetect")}
         </Button>
       </>
     );
@@ -209,7 +242,7 @@ export function InstallDialog() {
       <>
         <p className="flex items-start gap-2 text-[13px] leading-5 text-danger-fg">
           <CircleX className="mt-0.5 size-4 shrink-0 text-danger" />
-          {install.status === "cancelled" ? "설치를 중지했습니다." : `설치 실패 (exit ${install.code ?? "?"})`}
+          {install.status === "cancelled" ? t("install.cancelled") : t("install.failed", { code: install.code ?? "?" })}
         </p>
         {hint && <p className="text-[13px] leading-5 text-fg-2">{hint}</p>}
         <LiveLog log={install.log} />
@@ -218,23 +251,31 @@ export function InstallDialog() {
     actions = (
       <>
         <Button variant="ghost" onClick={choosePath}>
-          경로 직접 지정
+          {t("install.setPath")}
         </Button>
-        <CopyButton text={install.command} label="명령 복사" />
+        <CopyButton text={install.command} label={t("install.copyCmd")} />
         <Button variant="primary" data-autofocus onClick={() => void store.install(id)}>
-          다시 시도
+          {t("turn.retry")}
         </Button>
       </>
     );
   }
 
   return (
-    <Dialog open onClose={running ? () => store.openInstall(null) : close} labelledBy="install-title" className="w-[520px] max-w-full">
+    <Dialog
+      open
+      onClose={running ? () => store.openInstall(null) : close}
+      labelledBy="install-title"
+      className="w-[520px] max-w-full"
+    >
       <div className="space-y-4 p-5">
         <div>
-          <h2 id="install-title" className="flex items-center gap-2.5 text-[17px] leading-6 font-semibold tracking-[-0.01em] text-fg">
+          <h2
+            id="install-title"
+            className="flex items-center gap-2.5 text-[17px] leading-6 font-semibold tracking-[-0.01em] text-fg"
+          >
             <AgentTip color={def.color} size={12} />
-            {def.name} 설치
+            {t("install.title", { name: def.name })}
           </h2>
           <p className="mt-1 flex items-center gap-3 text-xs text-fg-3">
             {def.vendor}
@@ -244,7 +285,7 @@ export function InstallDialog() {
                 onClick={() => void openExternal(homepage)}
                 className="inline-flex items-center gap-1 rounded underline decoration-line-strong underline-offset-4 hover:text-fg"
               >
-                홈페이지
+                {t("install.homepage")}
                 <ExternalLink className="size-3" />
               </button>
             )}

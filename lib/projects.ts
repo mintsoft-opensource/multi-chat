@@ -1,3 +1,5 @@
+import { t } from "./i18n";
+
 /**
  * 프로젝트 = 폴더 묶음. dirs[0] 이 작업 폴더(프로세스 cwd), 나머지는 추가 폴더
  * (지원하는 CLI 에는 --add-dir / --include-directories 로, 아니면 프롬프트 머리말로 알려 준다).
@@ -44,7 +46,7 @@ export function mergeDirs(base: string[], add: string[]): string[] {
 
 export function makeProject(id: string, dirs: string[], name?: string): Project {
   const list = mergeDirs([], dirs);
-  return { id, dirs: list, name: name?.trim() || baseName(list[0] ?? "프로젝트") };
+  return { id, dirs: list, name: name?.trim() || baseName(list[0] ?? t("projects.defaultName")) };
 }
 
 /** 같은 폴더 구성(작업 폴더 + 추가 폴더 집합)인 프로젝트. 단일 폴더면 작업 폴더가 같은 프로젝트. */
@@ -72,5 +74,5 @@ export function splitDirsForFlag(flag: string | undefined, dirs: string[]): { fl
 /** 추가 폴더 플래그가 없는 CLI 에 보내는 프롬프트 머리말. */
 export function dirsPreamble(dirs: string[]): string {
   if (!dirs.length) return "";
-  return `[참고] 작업 폴더 외에 이 작업과 관련된 폴더:\n${dirs.map((d) => `- ${d}`).join("\n")}\n\n`;
+  return `${t("projects.preamble")}\n${dirs.map((d) => `- ${d}`).join("\n")}\n\n`;
 }

@@ -4,6 +4,7 @@
  */
 import { PRESETS } from "./agents";
 import type { Probe } from "./bridge";
+import { t } from "./i18n";
 import type { AgentStatus, ProcessRequest, RunEvent, SecretStatus } from "./tools";
 
 const timers = new Map<string, { handles: number[]; emit: (e: RunEvent) => void }>();
@@ -18,7 +19,7 @@ export async function mockDetect(probes: Probe[]): Promise<AgentStatus[]> {
       installed: ok,
       path: ok ? `(demo)/${p.program}` : null,
       version: ok ? "1.0.0-demo" : null,
-      error: ok ? null : `\`${p.program}\` 을(를) PATH 에서 찾지 못했습니다.`,
+      error: ok ? null : t("mock.notFound", { program: p.program }),
     };
   });
 }
@@ -26,12 +27,12 @@ export async function mockDetect(probes: Probe[]): Promise<AgentStatus[]> {
 function answer(program: string, prompt: string): string {
   const q = prompt.split("\n").filter(Boolean).at(-1)?.slice(0, 80) ?? "";
   return [
-    `**${program}** 데모 응답입니다. 실제 CLI 는 데스크톱 앱(\`npm run app:dev\`)에서 호출됩니다.`,
+    t("mock.answer", { program }),
     "",
     `> ${q}`,
     "",
-    "- 질문은 stdin 또는 인자로 전달됩니다",
-    "- 응답은 에이전트별 출력 형식을 파싱해 표시합니다",
+    t("mock.point1"),
+    t("mock.point2"),
     "",
     "```ts",
     `const agent = "${program}";`,
@@ -65,10 +66,23 @@ function script(req: ProcessRequest): string[] {
     case "amp":
       return [
         j({ type: "system", subtype: "init", session_id: sid, model: "demo" }),
-        j({ type: "assistant", message: { content: [{ type: "tool_use", name: "Read", input: { file_path: "README.md" } }] } }),
+        j({
+          type: "assistant",
+          message: { content: [{ type: "tool_use", name: "Read", input: { file_path: "README.md" } }] },
+        }),
         j({ type: "stream_event", event: { type: "message_start" } }),
-        ...chunks.map((c) => j({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: c } } })),
-        j({ type: "result", subtype: "success", is_error: false, result: text, session_id: sid, total_cost_usd: 0.0123, usage: { output_tokens: 87 } }),
+        ...chunks.map((c) =>
+          j({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: c } } }),
+        ),
+        j({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          result: text,
+          session_id: sid,
+          total_cost_usd: 0.0123,
+          usage: { output_tokens: 87 },
+        }),
       ];
     default:
       return text.split("\n");
@@ -83,21 +97,24 @@ function play(runId: string, command: string, lines: string[], speed: number, em
     handles.push(window.setTimeout(() => emit({ event: "stdout", data: { line } }), 300 + i * speed));
   });
   handles.push(
-    window.setTimeout(() => {
-      timers.delete(runId);
-      emit({ event: "exit", data: { code, cancelled: false } });
-    }, 400 + lines.length * speed),
+    window.setTimeout(
+      () => {
+        timers.delete(runId);
+        emit({ event: "exit", data: { code, cancelled: false } });
+      },
+      400 + lines.length * speed,
+    ),
   );
 }
 
 export async function mockRun(req: ProcessRequest, emit: (e: RunEvent) => void): Promise<void> {
-  const speed = 40 + (req.program.length * 37) % 180;
+  const speed = 40 + ((req.program.length * 37) % 180);
   play(req.runId, `${req.program} ${req.args.join(" ")}`, script(req), speed, emit);
 }
 
 export async function mockInstall(req: { runId: string; command: string }, emit: (e: RunEvent) => void): Promise<void> {
   const id = PRESETS.find((p) => p.install && Object.values(p.install).includes(req.command))?.id;
-  const lines = ["(demo) 설치를 흉내 냅니다", `> ${req.command}`, "added 1 package in 2s", "완료"];
+  const lines = [t("mock.installing"), `> ${req.command}`, "added 1 package in 2s", t("mock.done")];
   play(req.runId, req.command, lines, 350, (e) => {
     if (e.event === "exit" && id) installedNow.add(id);
     emit(e);
@@ -129,7 +146,7 @@ export async function mockSecretStatus(queries: { name: string; reveal: boolean 
 }
 
 export async function mockSetSecret(name: string, value: string) {
-  if (!value.trim()) throw new Error("빈 값은 저장할 수 없습니다");
+  if (!value.trim()) throw new Error(t("mock.emptySecret"));
   demoSecrets.set(name, value.trim());
 }
 

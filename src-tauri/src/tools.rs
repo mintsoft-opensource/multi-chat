@@ -3,6 +3,7 @@
 //! 어떤 에이전트를 어떤 인자로 띄울지는 프런트(lib/agents.ts)의 레지스트리가 정한다.
 //! 여기서는 OS 차이(Windows `.cmd` 셔틀, GUI 앱의 빈약한 PATH)만 흡수한다.
 
+use crate::i18n::{tr, trf};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -75,12 +76,15 @@ pub fn resolve_executable(
         return if p.is_file() {
             Ok(p)
         } else {
-            Err(format!("지정한 경로에 실행 파일이 없습니다: {custom}"))
+            Err(trf!(
+                "지정한 경로에 실행 파일이 없습니다: {custom}",
+                "No executable at the given path: {custom}"
+            ))
         };
     }
     let name = name.trim();
     if name.is_empty() {
-        return Err("실행할 명령이 비어 있습니다".into());
+        return Err(tr("실행할 명령이 비어 있습니다", "The command to run is empty").into());
     }
     // 경로가 포함된 이름은 그대로 확인
     if name.contains('/') || name.contains('\\') {
@@ -88,13 +92,21 @@ pub fn resolve_executable(
         return if p.is_file() {
             Ok(p)
         } else {
-            Err(format!("실행 파일이 없습니다: {name}"))
+            Err(trf!(
+                "실행 파일이 없습니다: {name}",
+                "Executable not found: {name}"
+            ))
         };
     }
     search_dirs(home)
         .iter()
         .find_map(|d| candidate_in(d, name))
-        .ok_or_else(|| format!("`{name}` 을(를) PATH 에서 찾지 못했습니다."))
+        .ok_or_else(|| {
+            trf!(
+                "`{name}` 을(를) PATH 에서 찾지 못했습니다.",
+                "Couldn't find `{name}` on PATH."
+            )
+        })
 }
 
 /// 자식 프로세스용 PATH: 실행 파일 폴더(옆에 node 가 있는 nvm 류 설치) + 기존 PATH + 추가 위치.

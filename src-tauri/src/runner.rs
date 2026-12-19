@@ -2,6 +2,7 @@
 //!
 //! 백엔드는 출력 줄을 해석하지 않고 그대로 프런트로 흘려보낸다 (에이전트별 파싱은 TS 쪽).
 
+use crate::i18n::{tr, trf};
 use crate::tools;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -18,6 +19,10 @@ use tokio::process::Command;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// 같은 설치가 이미 돌고 있을 때 오류 앞에 붙이는 표식. 프론트엔드가 화면 언어와 무관하게 알아본다
+/// (lib/store.ts 의 INSTALL_BUSY 와 같음).
+pub const INSTALL_BUSY: &str = "[install-busy]";
+
 /// 이 앱을 Claude Code 안에서 띄웠을 때 물려받는 변수 — 남아 있으면 claude 가 중첩 실행으로 오인한다.
 const STRIPPED_ENV: [&str; 3] = [
     "CLAUDECODE",
@@ -30,6 +35,16 @@ struct RunHandle {
     cancelled: Arc<AtomicBool>,
     /// 실행을 띄운 화면(웹뷰 페이지)의 토큰. 설치 명령은 None — 화면이 바뀌어도 끝까지 둔다.
     owner: Option<String>,
+    /// 설치 명령이면 그 명령 (앞뒤 공백 제거). 에이전트 실행은 None.
+    install: Option<String>,
+}
+
+/// 돌고 있는 설치 하나 — 화면이 새로 떠도 "설치 중"을 이어 보여 주고 중지할 수 있게.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RunningInstall {
+    pub run_id: String,
+    pub command: String,
 }
 
 #[derive(Default)]
@@ -38,8 +53,61 @@ pub struct Runs {
 }
 
 impl Runs {
-    fn insert(&self, id: String, handle: RunHandle) {
-        self.inner.lock().unwrap().insert(id, handle);
+    /// 띄운 프로세스를 등록하고 중지 표시를 돌려준다. 설치 명령은 `claim_install` 로 잡아 둔 자리를
+    /// 이어 쓴다 — 그 사이에 눌린 중지도 그대로 남는다.
+    fn attach(&self, id: String, pid: Option<u32>, owner: Option<String>) -> Arc<AtomicBool> {
+        let mut map = self.inner.lock().unwrap();
+        let handle = map.entry(id).or_insert_with(|| RunHandle {
+            pid: None,
+            cancelled: Arc::default(),
+            owner,
+            install: None,
+        });
+        handle.pid = pid;
+        handle.cancelled.clone()
+    }
+
+    /// 같은 설치 명령이 이미 돌고 있으면 거절하고, 아니면 자리를 잡아 둔다.
+    /// 확인과 등록을 한 번에 해서, 설치 버튼을 거의 동시에 두 번 눌러도 하나만 돈다.
+    fn claim_install(&self, id: &str, command: &str) -> Result<(), String> {
+        let mut map = self.inner.lock().unwrap();
+        if map.values().any(|h| h.install.as_deref() == Some(command)) {
+            return Err(format!(
+                "{INSTALL_BUSY} {}",
+                tr(
+                    "같은 설치가 이미 진행 중입니다",
+                    "This install is already running"
+                )
+            ));
+        }
+        map.insert(
+            id.to_string(),
+            RunHandle {
+                pid: None,
+                cancelled: Arc::default(),
+                owner: None,
+                install: Some(command.to_string()),
+            },
+        );
+        Ok(())
+    }
+
+    /// 돌고 있는 설치 (실행 id 와 명령). 명령 순으로 돌려준다.
+    pub fn installs(&self) -> Vec<RunningInstall> {
+        let mut list: Vec<RunningInstall> = self
+            .inner
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(id, h)| {
+                h.install.clone().map(|command| RunningInstall {
+                    run_id: id.clone(),
+                    command,
+                })
+            })
+            .collect();
+        list.sort_by(|a, b| a.command.cmp(&b.command));
+        list
     }
 
     fn remove(&self, id: &str) {
@@ -75,18 +143,21 @@ impl Runs {
         n
     }
 
-    /// 앱 종료 시 남은 프로세스 트리를 모두 정리한다.
-    pub fn kill_all(&self) {
-        let pids: Vec<u32> = self
-            .inner
-            .lock()
-            .unwrap()
-            .values()
-            .filter_map(|h| h.pid)
-            .collect();
+    /// 남은 실행(에이전트·설치 모두)을 중지로 표시하고 프로세스 트리를 끝낸다. 끝낸 수를 돌려준다.
+    /// 앱 종료 때와 업데이트 설치 직전에 부른다.
+    pub fn kill_all(&self) -> usize {
+        let pids: Vec<u32> = {
+            let map = self.inner.lock().unwrap();
+            for h in map.values() {
+                h.cancelled.store(true, Ordering::SeqCst);
+            }
+            map.values().filter_map(|h| h.pid).collect()
+        };
+        let n = pids.len();
         for pid in pids {
             kill_tree_blocking(pid);
         }
+        n
     }
 }
 
@@ -186,8 +257,8 @@ async fn probe_version(exe: &Path, args: &[String], home: Option<&Path>) -> Resu
     cmd.args(args);
     let out = tokio::time::timeout(Duration::from_secs(20), cmd.output())
         .await
-        .map_err(|_| "버전 확인 시간 초과".to_string())?
-        .map_err(|e| format!("실행 실패: {e}"))?;
+        .map_err(|_| tr("버전 확인 시간 초과", "Version check timed out").to_string())?
+        .map_err(|e| trf!("실행 실패: {e}", "Failed to run: {e}"))?;
     let first = |b: &[u8]| {
         String::from_utf8_lossy(b)
             .lines()
@@ -197,7 +268,7 @@ async fn probe_version(exe: &Path, args: &[String], home: Option<&Path>) -> Resu
     };
     first(&out.stdout)
         .or_else(|| first(&out.stderr))
-        .ok_or_else(|| "버전 정보를 읽지 못했습니다".to_string())
+        .ok_or_else(|| tr("버전 정보를 읽지 못했습니다", "Couldn't read the version").to_string())
 }
 
 #[tauri::command]
@@ -300,18 +371,17 @@ fn spawn_and_stream(
     } else {
         Stdio::null()
     });
-    let mut child = cmd.spawn().map_err(|e| format!("실행 실패: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        runs.remove(&run_id); // 잡아 둔 설치 자리를 푼다
+        trf!("실행 실패: {e}", "Failed to run: {e}")
+    })?;
 
     let pid = child.id();
-    let cancelled = Arc::new(AtomicBool::new(false));
-    runs.insert(
-        run_id.clone(),
-        RunHandle {
-            pid,
-            cancelled: cancelled.clone(),
-            owner,
-        },
-    );
+    let cancelled = runs.attach(run_id.clone(), pid, owner);
+    if cancelled.load(Ordering::SeqCst) {
+        // 띄우는 사이에 중지가 눌렸다 — 방금 띄운 프로세스를 바로 끝낸다.
+        let _ = child.start_kill();
+    }
     let _ = on_event.send(RunEvent::Started {
         pid,
         command: display,
@@ -389,10 +459,17 @@ pub async fn run_process(
         .filter(|s| !s.is_empty())
     {
         Some(dir) => PathBuf::from(dir),
-        None => home.clone().ok_or("작업 폴더를 정할 수 없습니다")?,
+        None => home.clone().ok_or(tr(
+            "작업 폴더를 정할 수 없습니다",
+            "Couldn't determine the working folder",
+        ))?,
     };
     if !cwd.is_dir() {
-        return Err(format!("작업 폴더가 없습니다: {}", cwd.display()));
+        return Err(trf!(
+            "작업 폴더가 없습니다: {}",
+            "The working folder doesn't exist: {}",
+            cwd.display()
+        ));
     }
 
     let args = tools::sanitize_args_for(&exe, request.args);
@@ -407,12 +484,18 @@ pub async fn run_process(
             }
             Ok(None) => {
                 let _ = on_event.send(RunEvent::Stderr {
-                    line: format!("[multi-chat] 저장된 {name} 값이 없어 넣지 못했습니다 (CLI 로그인 상태로 실행)"),
+                    line: trf!(
+                        "[multi-chat] 저장된 {name} 값이 없어 넣지 못했습니다 (CLI 로그인 상태로 실행)",
+                        "[multi-chat] No saved value for {name}, so it wasn't set (running with the CLI login)"
+                    ),
                 });
             }
             Err(e) => {
                 let _ = on_event.send(RunEvent::Stderr {
-                    line: format!("[multi-chat] {name} 을(를) 자격 증명 저장소에서 읽지 못해 넣지 못했습니다: {e}"),
+                    line: trf!(
+                        "[multi-chat] {name} 을(를) 자격 증명 저장소에서 읽지 못해 넣지 못했습니다: {e}",
+                        "[multi-chat] Couldn't read {name} from the credential store, so it wasn't set: {e}"
+                    ),
                 });
             }
         }
@@ -440,7 +523,7 @@ pub async fn run_install(
     let home = home_dir(&app);
     let command = request.command.trim().to_string();
     if command.is_empty() {
-        return Err("설치 명령이 비어 있습니다".into());
+        return Err(tr("설치 명령이 비어 있습니다", "The install command is empty").into());
     }
 
     #[cfg(windows)]
@@ -473,6 +556,8 @@ pub async fn run_install(
     if let Some(h) = &home {
         cmd.current_dir(h);
     }
+    // 같은 설치를 두 번 돌리지 않는다 (새로고침 뒤 다시 누른 경우 등).
+    runs.claim_install(&request.run_id, &command)?;
     spawn_and_stream(
         &app,
         &runs,
@@ -485,12 +570,25 @@ pub async fn run_install(
     )
 }
 
+/// 지금 돌고 있는 설치 명령들 — 새로고침한 화면이 "설치 중" 표시를 이어 가고 같은 설치를 다시 띄우지 않게 한다.
+#[tauri::command]
+pub fn running_installs(runs: State<'_, Runs>) -> Vec<RunningInstall> {
+    runs.installs()
+}
+
 /// 화면(웹뷰)이 새로 뜰 때 한 번 부른다. 이전 화면이 띄운 뒤 결과를 받을 곳을 잃은 에이전트 프로세스
 /// (웹뷰 새로고침, 개발 중 전체 새로고침 등)가 보이지 않는 채로 계속 도는 일을 막는다.
 /// 지금 화면(`owner`)이 띄운 실행과 설치 명령은 건드리지 않는다.
 #[tauri::command(async)]
 pub fn cancel_stale_runs(runs: State<'_, Runs>, owner: String) -> Result<usize, String> {
     Ok(runs.cancel_others(&owner))
+}
+
+/// 앱 업데이트를 설치하기 직전에 부른다. Windows 는 설치를 시작하면 앱이 곧바로 끝나서(std::process::exit)
+/// RunEvent::Exit 의 정리가 돌지 않는다 — 돌고 있는 에이전트·설치 프로세스가 남지 않게 먼저 모두 끝낸다.
+#[tauri::command(async)]
+pub fn prepare_update(runs: State<'_, Runs>) -> Result<usize, String> {
+    Ok(runs.kill_all())
 }
 
 #[tauri::command]
@@ -550,19 +648,69 @@ mod tests {
     #[test]
     fn stale_runs_are_those_of_other_pages_only() {
         let runs = Runs::default();
-        let flag = |owner: Option<&str>| RunHandle {
-            pid: None,
-            cancelled: Arc::new(AtomicBool::new(false)),
-            owner: owner.map(String::from),
-        };
-        runs.insert("mine".into(), flag(Some("page-b")));
-        runs.insert("old".into(), flag(Some("page-a")));
-        runs.insert("install".into(), flag(None));
+        runs.attach("mine".into(), None, Some("page-b".into()));
+        runs.attach("old".into(), None, Some("page-a".into()));
+        runs.claim_install("install", "npm i -g x").unwrap();
+        runs.attach("install".into(), None, None);
         runs.cancel_others("page-b");
         let map = runs.inner.lock().unwrap();
         assert!(!map["mine"].cancelled.load(Ordering::SeqCst));
         assert!(map["old"].cancelled.load(Ordering::SeqCst));
         assert!(!map["install"].cancelled.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn same_install_cannot_run_twice() {
+        let runs = Runs::default();
+        runs.attach("agent".into(), Some(1), Some("page".into())); // 에이전트 실행은 설치 목록에 없다
+        runs.claim_install("i1", "npm install -g b").unwrap();
+        runs.attach("i1".into(), Some(2), None);
+        let busy = runs.claim_install("i2", "npm install -g b").unwrap_err();
+        assert!(
+            busy.starts_with(INSTALL_BUSY),
+            "언어와 무관한 표식으로 시작한다: {busy}"
+        );
+        runs.claim_install("i3", "npm install -g a").unwrap(); // 다른 설치는 함께 돈다
+        let cmds = |r: &Runs| {
+            r.installs()
+                .into_iter()
+                .map(|i| i.command)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(cmds(&runs), ["npm install -g a", "npm install -g b"]);
+        {
+            // 거절된 요청은 자리를 남기지 않고, 붙인 뒤에도 설치 명령과 pid 가 함께 남는다
+            let map = runs.inner.lock().unwrap();
+            assert!(!map.contains_key("i2"));
+            assert_eq!(map["i1"].pid, Some(2));
+            assert_eq!(map["i1"].install.as_deref(), Some("npm install -g b"));
+        }
+        runs.remove("i1"); // 끝나면 같은 설치를 다시 돌릴 수 있다
+        assert_eq!(cmds(&runs), ["npm install -g a"]);
+        runs.claim_install("i4", "npm install -g b").unwrap();
+    }
+
+    #[test]
+    fn update_stops_agents_and_installs_alike() {
+        let runs = Runs::default();
+        // pid 없이 등록한다 — 실제 프로세스를 끝내지 않고 표시만 확인한다.
+        runs.attach("agent".into(), None, Some("page".into()));
+        runs.claim_install("install", "npm install -g x").unwrap();
+        assert_eq!(runs.kill_all(), 0);
+        let map = runs.inner.lock().unwrap();
+        assert!(map["agent"].cancelled.load(Ordering::SeqCst));
+        assert!(map["install"].cancelled.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn cancel_before_spawn_is_kept_when_attaching() {
+        let runs = Runs::default();
+        runs.claim_install("i", "x").unwrap();
+        assert_eq!(runs.mark_cancelled("i"), Some(None));
+        assert!(
+            runs.attach("i".into(), Some(7), None)
+                .load(Ordering::SeqCst)
+        );
     }
 
     #[test]

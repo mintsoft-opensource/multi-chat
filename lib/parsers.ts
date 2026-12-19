@@ -10,6 +10,17 @@
  * JSON 이 아닌 줄은 `raw` 로 넘겨, 형식이 바뀐 버전에서도 출력이 사라지지 않게 한다.
  */
 import type { ParserKind } from "./agents";
+import { safeSlice } from "./text";
+import { t as tr, type MessageKey } from "./i18n";
+
+/** 파서가 붙이는 활동 이름 — 대화 파일에 저장된 이름을 화면 언어로 바꿔 보여 줄 때 쓴다. */
+export const ACTIVITY_KEYS: readonly MessageKey[] = [
+  "activity.thinking",
+  "activity.shell",
+  "activity.fileChange",
+  "activity.webSearch",
+  "activity.reasoning",
+];
 
 export type ParsedEvent =
   | { kind: "text"; text: string }
@@ -38,7 +49,33 @@ const num = (v: unknown): number | undefined => (typeof v === "number" && Number
 const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
 export const stripAnsi = (s: string) => s.replace(ANSI, "");
 
-const clip = (s: string, n = 160) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+const clip = (s: string, n = 160) => (s.length > n ? `${safeSlice(s, 0, n - 1)}…` : s);
+
+const POWERSHELL =
+  /^"?[^"\s]*?(?:powershell|pwsh)(?:\.exe)?"?(?:\s+-(?:NoProfile|NoLogo|NonInteractive|ExecutionPolicy\s+\S+))*\s+-Command\s+([\s\S]+)$/i;
+const POSIX_SHELL = /^"?(?:\S*\/)?(?:bash|zsh|sh)"?\s+-l?c\s+([\s\S]+)$/;
+
+/**
+ * 셸 명령을 사람이 읽을 모양으로. Codex 는 실행 명령을 셸 따옴표로 감싸 보낸다 —
+ * Windows: `"C:\\WINDOWS\\...\\powershell.exe" -Command 'Get-ChildItem'` (경로의 역슬래시가 두 번씩),
+ * macOS·Linux: `/bin/bash -lc 'ls -la'`. 감싼 셸을 벗겨 실제로 돈 명령만 남긴다.
+ */
+export function prettyCommand(command: string): string {
+  const cmd = command.trim();
+  const shell = POWERSHELL.exec(cmd) ?? POSIX_SHELL.exec(cmd);
+  if (shell) {
+    const inner = shell[1].trim();
+    if (inner.length >= 2 && inner.startsWith("'") && inner.endsWith("'")) {
+      return inner.slice(1, -1).replace(/''/g, "'");
+    }
+    if (inner.length >= 2 && inner.startsWith('"') && inner.endsWith('"')) {
+      return inner.slice(1, -1).replace(/\\(["\\$`])/g, (_m, c: string) => c);
+    }
+    return inner;
+  }
+  // 감싼 셸을 못 알아봐도, 따옴표 처리로 두 번 찍힌 역슬래시는 한 번으로.
+  return cmd.replace(/\\\\/g, () => "\\");
+}
 
 function textEvent(st: State, text: string): ParsedEvent[] {
   if (!text) return [];
@@ -84,7 +121,7 @@ function claudeLike(o: Json, st: State): ParsedEvent[] {
         st.deltaChars = 0;
       } else if (e.type === "content_block_start") {
         const b = isObj(e.content_block) ? e.content_block : undefined;
-        if (b?.type === "thinking") ev.push({ kind: "activity", label: "생각 중" });
+        if (b?.type === "thinking") ev.push({ kind: "activity", label: tr("activity.thinking") });
       } else if (e.type === "content_block_delta") {
         const d = isObj(e.delta) ? e.delta : undefined;
         const t = d?.type === "text_delta" ? str(d.text) : undefined;
@@ -117,7 +154,7 @@ function claudeLike(o: Json, st: State): ParsedEvent[] {
       const err = isObj(o.error) ? str(o.error.message) : str(o.error);
       const errors = Array.isArray(o.errors) ? o.errors.filter((x): x is string => typeof x === "string") : [];
       if (isError) {
-        ev.push({ kind: "error", message: err ?? str(o.result) ?? (errors.join("\n") || "알 수 없는 오류") });
+        ev.push({ kind: "error", message: err ?? str(o.result) ?? (errors.join("\n") || tr("parser.unknownError")) });
       }
       const usage = isObj(o.usage) ? o.usage : {};
       ev.push({
@@ -159,26 +196,35 @@ function codex(o: Json, st: State): ParsedEvent[] {
           if (done) ev.push(...textEvent(st, str(item.text) ?? ""));
           break;
         case "command_execution":
-          once({ kind: "activity", label: "셸", detail: clip(str(item.command) ?? "") });
+          once({ kind: "activity", label: tr("activity.shell"), detail: clip(prettyCommand(str(item.command) ?? "")) });
           break;
         case "file_change": {
           if (!done) break;
           const changes = Array.isArray(item.changes) ? item.changes : [];
           const paths = changes.map((c) => (isObj(c) ? str(c.path) : undefined)).filter(Boolean);
-          once({ kind: "activity", label: "파일 변경", detail: clip(paths.join(", ")) });
+          once({ kind: "activity", label: tr("activity.fileChange"), detail: clip(paths.join(", ")) });
           break;
         }
         case "mcp_tool_call":
-          once({ kind: "activity", label: "MCP", detail: [str(item.server), str(item.tool)].filter(Boolean).join(" · ") });
+          once({
+            kind: "activity",
+            label: "MCP",
+            detail: [str(item.server), str(item.tool)].filter(Boolean).join(" · "),
+          });
           break;
         case "web_search":
-          once({ kind: "activity", label: "웹 검색", detail: clip(str(item.query) ?? "") });
+          once({ kind: "activity", label: tr("activity.webSearch"), detail: clip(str(item.query) ?? "") });
           break;
         case "reasoning":
-          if (done) once({ kind: "activity", label: "추론", detail: clip(str(item.text) ?? "") || undefined });
+          if (done)
+            once({
+              kind: "activity",
+              label: tr("activity.reasoning"),
+              detail: clip(str(item.text) ?? "") || undefined,
+            });
           break;
         case "error":
-          if (done) ev.push({ kind: "warning", message: str(item.message) ?? "경고" });
+          if (done) ev.push({ kind: "warning", message: str(item.message) ?? tr("parser.warning") });
           break;
       }
       return ev;
@@ -190,11 +236,11 @@ function codex(o: Json, st: State): ParsedEvent[] {
     }
     case "turn.failed": {
       const err = isObj(o.error) ? str(o.error.message) : undefined;
-      ev.push({ kind: "error", message: err ?? "요청이 실패했습니다" });
+      ev.push({ kind: "error", message: err ?? tr("parser.requestFailed") });
       return ev;
     }
     case "error":
-      ev.push({ kind: "error", message: str(o.message) ?? "오류" });
+      ev.push({ kind: "error", message: str(o.message) ?? tr("parser.error") });
       return ev;
     default:
       return ev;
@@ -228,14 +274,14 @@ function gemini(o: Json, st: State): ParsedEvent[] {
       st.deltaChars = 0;
       return ev;
     case "error": {
-      const message = str(o.message) ?? "오류";
+      const message = str(o.message) ?? tr("parser.error");
       ev.push(o.severity === "warning" ? { kind: "warning", message } : { kind: "error", message });
       return ev;
     }
     case "result": {
       if (o.status === "error") {
         const err = isObj(o.error) ? str(o.error.message) : undefined;
-        ev.push({ kind: "error", message: err ?? "요청이 실패했습니다" });
+        ev.push({ kind: "error", message: err ?? tr("parser.requestFailed") });
       }
       const stats = isObj(o.stats) ? o.stats : {};
       ev.push({ kind: "final", outputTokens: num(stats.output_tokens) });

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createParser, type ParsedEvent } from "./parsers";
+import { createParser, prettyCommand, type ParsedEvent } from "./parsers";
 import type { ParserKind } from "./agents";
 
 /** 실제 CLI 출력(2026-12 기준 claude 2.1.351 / codex 0.169.0 / qwen 0.14.5)을 줄여 옮긴 샘플. */
@@ -149,5 +149,29 @@ describe("형식 밖 출력", () => {
   });
   it("깨진 JSON 도 raw", () => {
     expect(run("claude", ["{not json"])).toEqual([{ kind: "raw", text: "{not json" }]);
+  });
+});
+
+describe("셸 명령 표시 (prettyCommand)", () => {
+  it("Codex 가 Windows 에서 보내는 PowerShell 감싸기를 벗긴다 (실제 출력, codex 0.169)", () => {
+    // JSON 을 풀면 경로의 역슬래시가 두 번씩 남아 있다.
+    const fromCodex = String.raw`"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command 'Get-ChildItem -Force -File -Name'`;
+    expect(prettyCommand(fromCodex)).toBe("Get-ChildItem -Force -File -Name");
+    const ev = run("codex", [
+      { type: "item.started", item: { id: "c1", type: "command_execution", command: fromCodex, status: "in_progress" } },
+      { type: "item.completed", item: { id: "c1", type: "command_execution", command: fromCodex, exit_code: 0 } },
+    ]);
+    expect(ev).toEqual([{ kind: "activity", label: "셸", detail: "Get-ChildItem -Force -File -Name" }]);
+  });
+  it("작은따옴표 안의 '' 는 ' 로, 옵션이 붙은 PowerShell 도", () => {
+    expect(prettyCommand(`pwsh.exe -NoProfile -Command 'Write-Output ''hi'''`)).toBe("Write-Output 'hi'");
+  });
+  it("macOS·Linux 의 bash -lc 감싸기도 벗긴다", () => {
+    expect(prettyCommand(`/bin/bash -lc 'ls -la src'`)).toBe("ls -la src");
+    expect(prettyCommand(`bash -lc "echo \\"a\\" \\$HOME"`)).toBe(`echo "a" $HOME`);
+  });
+  it("감싼 셸이 아니면 두 번 찍힌 역슬래시만 한 번으로", () => {
+    expect(prettyCommand(String.raw`type C:\\tmp\\a.txt`)).toBe(String.raw`type C:\tmp\a.txt`);
+    expect(prettyCommand("git status")).toBe("git status");
   });
 });

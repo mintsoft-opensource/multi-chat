@@ -1,3 +1,5 @@
+import { getLocale, intlLocale, t } from "@/lib/i18n";
+
 /** 사이드바·접힌 레일에 프로젝트를 적을 때 쓰는 표시용 변환. 상태는 건드리지 않는다. */
 
 /**
@@ -35,14 +37,19 @@ export function shortPath(path: string, max = 30): string {
  */
 export function monogram(name: string): string {
   // macOS 폴더 이름은 한글이 자모로 풀린(NFD) 채 오기도 한다 — 합친 뒤 눈에 보이는 글자 단위로 자른다.
-  const words = name.normalize("NFC").trim().split(/[\s\-_./\\]+/).filter(Boolean);
+  const words = name
+    .normalize("NFC")
+    .trim()
+    .split(/[\s\-_./\\]+/)
+    .filter(Boolean);
   if (!words.length) return "?";
   const first = graphemes(words[0]);
   if (words.length >= 2) return first[0] + graphemes(words[1])[0];
   return first.slice(0, 2).join("");
 }
 
-const segmenter = typeof Intl !== "undefined" && "Segmenter" in Intl ? new Intl.Segmenter("ko", { granularity: "grapheme" }) : null;
+const segmenter =
+  typeof Intl !== "undefined" && "Segmenter" in Intl ? new Intl.Segmenter("ko", { granularity: "grapheme" }) : null;
 /** 눈에 보이는 글자(자소 결합·이모지 포함) 단위로 나눈다. */
 function graphemes(s: string): string[] {
   return segmenter ? Array.from(segmenter.segment(s), (x) => x.segment) : Array.from(s);
@@ -50,14 +57,27 @@ function graphemes(s: string): string[] {
 
 const DAY = 86_400_000;
 
+const fullFormats = new Map<string, Intl.DateTimeFormat>();
+/** 날짜와 시각을 길게 (마우스를 올렸을 때 보이는 정확한 때). 화면 언어를 따른다. */
+export function fullTime(at: number): string {
+  const loc = intlLocale();
+  let f = fullFormats.get(loc);
+  if (!f) fullFormats.set(loc, (f = new Intl.DateTimeFormat(loc, { dateStyle: "long", timeStyle: "short" })));
+  return f.format(at);
+}
+
 /** 마지막 질문이 언제였는지: 방금 · N분 전 · N시간 전 · N일 전 · 그보다 오래면 날짜. */
 export function relativeTime(at: number, now: number): string {
   const d = Math.max(0, now - at);
-  if (d < 60_000) return "방금";
-  if (d < 3_600_000) return `${Math.floor(d / 60_000)}분 전`;
-  if (d < DAY) return `${Math.floor(d / 3_600_000)}시간 전`;
-  if (d < 7 * DAY) return `${Math.floor(d / DAY)}일 전`;
-  return new Intl.DateTimeFormat("ko-KR", { month: "long", day: "numeric" }).format(at);
+  if (d < 60_000) return t("time.justNow");
+  if (d < 3_600_000) return t("time.minutes", { n: Math.floor(d / 60_000) });
+  if (d < DAY) return t("time.hours", { n: Math.floor(d / 3_600_000) });
+  if (d < 7 * DAY) return t("time.days", { n: Math.floor(d / DAY) });
+  // 한국어는 "11월 30일", 영어는 "Nov 30" — 좁은 칸에 들어가게 영어는 짧은 달 이름.
+  return new Intl.DateTimeFormat(intlLocale(), {
+    month: getLocale() === "ko" ? "long" : "short",
+    day: "numeric",
+  }).format(at);
 }
 
 /** 여러 줄 질문을 한 줄 미리보기로. */

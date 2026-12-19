@@ -4,6 +4,8 @@
  * 목록(메타)은 설정과 함께 localStorage 에, 본문은 백엔드가 앱 데이터 폴더의 파일로 저장한다.
  * 이 모듈은 본문을 파일 형식으로 바꾸고(줄이기 포함) 다시 읽는 순수 함수만 둔다.
  */
+import { t as tr } from "./i18n";
+import { safeSlice } from "./text";
 import type { Conversation, Round, Turn } from "./store";
 
 export interface ChatMeta {
@@ -43,8 +45,8 @@ const DETAIL_MAX = 4000;
 const TITLE_MAX = 120;
 const PROMPT_MAX = 300;
 
-export const chatTitle = (prompt: string) => prompt.trim().slice(0, TITLE_MAX);
-export const clipPrompt = (prompt: string) => prompt.trim().slice(0, PROMPT_MAX);
+export const chatTitle = (prompt: string) => safeSlice(prompt.trim(), 0, TITLE_MAX);
+export const clipPrompt = (prompt: string) => safeSlice(prompt.trim(), 0, PROMPT_MAX);
 
 /** 파일에 쓸 턴 — 원본 출력은 끝난 턴이면 본문에 이미 합쳐져 있으므로 버리고, 로그는 끝부분만 남긴다. */
 function slimTurn(t: Turn): Turn {
@@ -55,7 +57,7 @@ function slimTurn(t: Turn): Turn {
     activities: t.activities
       .slice(-ACTIVITY_KEEP)
       .map((a) =>
-        a.detail && a.detail.length > DETAIL_MAX ? { ...a, detail: `${a.detail.slice(0, DETAIL_MAX)}…` } : a,
+        a.detail && a.detail.length > DETAIL_MAX ? { ...a, detail: `${safeSlice(a.detail, 0, DETAIL_MAX)}…` } : a,
       ),
   };
 }
@@ -85,8 +87,6 @@ export function serializeChat(
   });
 }
 
-const CLOSED_NOTE = "앱이 닫혀서 응답이 중단됐습니다";
-
 /** 파일에서 읽은 턴 — 저장 당시 응답 중이던 턴은 '중지됨'으로 닫는다. 빠진 필드는 기본값으로 채운다. */
 function reviveTurn(raw: Partial<Turn>, savedAt: number | null): Turn | null {
   if (!raw || typeof raw.id !== "string" || typeof raw.agentId !== "string") return null;
@@ -110,13 +110,21 @@ function reviveTurn(raw: Partial<Turn>, savedAt: number | null): Turn | null {
     text: (t.text || t.raw.join("\n")).replace(/\s+$/, ""),
     raw: [],
     endedAt: t.endedAt ?? savedAt ?? t.startedAt,
-    warnings: [...t.warnings, CLOSED_NOTE],
+    warnings: [...t.warnings, tr("chats.closedNote")],
   };
+}
+
+/** 파일에서 읽은 라운드 — '좋은 답' 표시는 지금 있는 에이전트이고 그 질문을 받았을 때만 남긴다 (예전 파일에는 없다). */
+function reviveRound(raw: Round, known: (agentId: string) => boolean): Round {
+  if (!raw || typeof raw !== "object") return raw;
+  const { best, ...rest } = raw;
+  const ok = typeof best === "string" && known(best) && Array.isArray(raw.agentIds) && raw.agentIds.includes(best);
+  return ok ? { ...rest, best } : rest;
 }
 
 /**
  * 파일 본문 → 대화 상태. 형식이 틀리면 예외.
- * - 지금 없는 에이전트(지운 커스텀 등)의 대화는 뺀다.
+ * - 지금 없는 에이전트(지운 커스텀 등)의 대화는 뺀다. 그 에이전트에 붙은 '좋은 답' 표시도 뺀다.
  * - 저장 당시 작업 폴더가 지금과 다르면 CLI 세션(폴더에 묶임)을 끊는다 → 다음 질문은 기록 첨부 방식.
  */
 export function parseChat(
@@ -135,7 +143,7 @@ export function parseChat(
     roundSeq?: number;
   };
   if (!data || typeof data !== "object" || !data.conversations || typeof data.conversations !== "object")
-    throw new Error("대화 파일 형식이 올바르지 않습니다");
+    throw new Error(tr("chats.badFile"));
   const savedAt = typeof data.savedAt === "number" ? data.savedAt : null;
   const moved = !!opts.root && typeof data.cwd === "string" && !opts.samePath(data.cwd, opts.root);
   const conversations: Record<string, Conversation> = {};
@@ -149,7 +157,7 @@ export function parseChat(
   }
   return {
     conversations,
-    rounds: Array.isArray(data.rounds) ? data.rounds : [],
+    rounds: Array.isArray(data.rounds) ? data.rounds.map((r) => reviveRound(r, opts.known)) : [],
     roundSeq: typeof data.roundSeq === "number" ? data.roundSeq : 0,
     focused: null,
   };

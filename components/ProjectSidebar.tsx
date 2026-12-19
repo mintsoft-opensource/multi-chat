@@ -16,21 +16,26 @@ import {
 import clsx from "clsx";
 import {
   ChevronRight,
+  FileDown,
   FolderPlus,
   LoaderCircle,
   PanelLeftClose,
   PanelLeftOpen,
   Pencil,
+  Search,
   SquarePen,
   Trash2,
+  X,
 } from "lucide-react";
-import { pickFolders } from "@/lib/bridge";
+import { pickFolders, searchChats, type ChatHit } from "@/lib/bridge";
 import { projectChats, type ChatMeta } from "@/lib/chats";
+import { rich, tn, useT } from "@/lib/i18n";
 import type { Project } from "@/lib/projects";
+import { BODY_SEARCH_MIN, matchChats, mergeHits, splitMatch, type SearchResult } from "@/lib/search";
 import { chatRunning, runningChatIds, summarizeProjects, useApp, type ProjectSummary } from "@/lib/store";
 import { useNow } from "@/lib/useNow";
 import { BROADCAST_INPUT_ID } from "./Composer";
-import { monogram, oneLine, relativeTime, shortPath } from "./projectFormat";
+import { fullTime, monogram, oneLine, relativeTime, shortPath } from "./projectFormat";
 import { AppMark, Button, IconButton, fieldClass } from "./ui";
 
 /** 이보다 좁은 창에서는 (사용자가 정해 두지 않았다면) 사이드바를 레일로 접어 답변 칸에 폭을 내준다. */
@@ -72,6 +77,15 @@ const chatKey = (id: string) => `c:${id}`;
 const draftKey = (projectId: string) => `n:${projectId}`;
 /** "이전 대화 더 보기 / 최근 것만 보기" 줄. */
 const moreKey = (projectId: string) => `m:${projectId}`;
+/** 검색 결과 줄. */
+const searchKey = (chatId: string) => `s:${chatId}`;
+
+/** 글자를 멈춘 뒤 이만큼 기다렸다가 대화 내용(파일)에서 찾는다 — 제목·마지막 질문은 기다리지 않고 곧바로 거른다. */
+const SEARCH_DEBOUNCE_MS = 250;
+
+/** 마크다운으로 내보내기 단축키 (대화 줄에 포커스가 있을 때). */
+const isExportKey = (e: KeyboardEvent) =>
+  (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "e" && !e.repeat;
 
 /**
  * ↑↓ · Home · End 로 목록 안에서 옮겨 다닌다. 프로젝트 줄과 그 아래 대화 줄이 보이는 순서대로 한 줄로 이어진다.
@@ -114,7 +128,7 @@ const LiveCursor = ({ className }: { className?: string }) => (
 const ExtraDirs = ({ count }: { count: number }) => (
   <span className="shrink-0 tabular-nums">
     <span aria-hidden>+{count}</span>
-    <span className="sr-only">추가 폴더 {count}개</span>
+    <span className="sr-only">{tn("common.extraDirs", count)}</span>
   </span>
 );
 
@@ -139,8 +153,6 @@ const newChatClass =
 
 const dangerToast = (text: string) =>
   useApp.setState((s) => ({ toasts: [...s.toasts, { id: crypto.randomUUID(), text, tone: "danger" as const }] }));
-
-const fullTime = new Intl.DateTimeFormat("ko-KR", { dateStyle: "long", timeStyle: "short" });
 
 /** 프로젝트 하나와 그 아래에 보일 대화들. */
 interface Group {
@@ -173,6 +185,8 @@ interface Group {
  * props 가 없으므로 memo 로 감싸 부모(App)가 답변 줄마다 다시 그려져도 따라 그리지 않는다.
  */
 export const ProjectSidebar = memo(function ProjectSidebar() {
+  // memo 라도 이 훅이 언어 변경을 구독해 목록 전체를 다시 그린다.
+  const t = useT();
   const projects = useApp((s) => s.projects);
   const activeId = useApp((s) => s.activeProject);
   const chats = useApp((s) => s.chats);
@@ -208,6 +222,36 @@ export const ProjectSidebar = memo(function ProjectSidebar() {
   const aside = useRef<HTMLElement>(null);
   const toggled = useRef(false);
 
+  // ── 대화 검색: 제목·마지막 질문은 글자를 칠 때마다 곧바로, 주고받은 내용은 잠깐 멈췄을 때 파일에서 찾는다.
+  const [query, setQuery] = useState("");
+  /** 내용 검색 결과와, 그것이 어느 검색어의 결과인지 (늦게 온 예전 결과를 섞지 않으려고 같이 둔다). */
+  const [found, setFound] = useState<{ q: string; hits: ChatHit[]; failed: boolean } | null>(null);
+  const searchInput = useRef<HTMLInputElement>(null);
+  /** 접힌 레일에서 검색을 눌렀다 — 펼쳐진 뒤 검색 칸에 포커스를 넣는다. */
+  const wantSearch = useRef(false);
+  const q = query.trim();
+  const searching = q !== "";
+  const deep = q.length >= BODY_SEARCH_MIN;
+  useEffect(() => {
+    if (!deep) return;
+    let stale = false;
+    const timer = window.setTimeout(() => {
+      searchChats(q).then(
+        (hits) => !stale && setFound({ q, hits, failed: false }),
+        () => !stale && setFound({ q, hits: [], failed: true }),
+      );
+    }, SEARCH_DEBOUNCE_MS);
+    return () => {
+      stale = true;
+      window.clearTimeout(timer);
+    };
+  }, [q, deep]);
+  const body = deep && found?.q === q ? found : null;
+  const results = useMemo(
+    () => (searching ? mergeHits(matchChats(chats, q), body?.hits ?? [], chats) : []),
+    [searching, chats, q, body],
+  );
+
   const groups = useMemo<Group[]>(
     () =>
       projects.map((p) => {
@@ -242,15 +286,24 @@ export const ProjectSidebar = memo(function ProjectSidebar() {
   // 목록에서 Tab 이 멈추는 자리는 하나: 마지막으로 포커스했던 줄, 없으면 지금 프로젝트.
   const activeKey = activeId != null && projects.some((p) => p.id === activeId) ? projectKey(activeId) : null;
   const tabTarget = roving != null && rowKeys.includes(roving) ? roving : (activeKey ?? rowKeys[0] ?? null);
+  // 검색 결과 목록도 Tab 한 번에 들어오고 나간다 — 멈추는 자리는 마지막으로 포커스했던 결과, 없으면 첫 결과.
+  const searchTab = results.find((r) => searchKey(r.chat.id) === roving)?.chat.id ?? results[0]?.chat.id ?? null;
 
   // 접거나 펼치면 고치던 이름·제거 확인은 버린다 — 다시 펼칠 때 남은 확인 버튼이 포커스를 가져가지 않게.
   useEffect(() => {
     setRenaming(null);
     setConfirming(null);
+    if (collapsed) setQuery(""); // 레일에는 결과를 보여 줄 자리가 없다
   }, [collapsed]);
 
   // 접기/펼치기 버튼은 두 모양이 서로 다른 자리에 있다 — 눌러서 바꿨으면 새 버튼으로 포커스를 옮긴다.
   useLayoutEffect(() => {
+    if (wantSearch.current && !collapsed) {
+      wantSearch.current = false;
+      toggled.current = false;
+      searchInput.current?.focus();
+      return;
+    }
     if (!toggled.current) return;
     toggled.current = false;
     aside.current?.querySelector<HTMLElement>("[data-sidebar-toggle]")?.focus();
@@ -274,6 +327,35 @@ export const ProjectSidebar = memo(function ProjectSidebar() {
       root?.querySelector('[data-project-item][aria-current="true"]')
     )?.scrollIntoView({ block: "nearest" });
   }, [activeId, activeChat, collapsed]);
+
+  /** 검색 칸으로 간다. 접혀 있으면 먼저 펼친다. */
+  const focusSearch = () => {
+    if (collapsed) {
+      wantSearch.current = true;
+      useApp.getState().setSidebarCollapsed(false);
+      return;
+    }
+    searchInput.current?.focus();
+    searchInput.current?.select();
+  };
+  const focusSearchNow = useRef(focusSearch);
+  focusSearchNow.current = focusSearch;
+  // Ctrl+K (macOS ⌘K) — 어디서든 대화 검색으로. 대화상자가 열려 있으면 그쪽이 키를 받는다.
+  useEffect(() => {
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== "k") return;
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      e.preventDefault();
+      focusSearchNow.current();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+  /** 검색을 끝내고 원래 목록으로 돌아간다 (포커스는 검색 칸에). */
+  const clearSearch = () => {
+    setQuery("");
+    searchInput.current?.focus();
+  };
 
   const active = projects.find((p) => p.id === activeId);
   const newProject = async () => {
@@ -312,18 +394,16 @@ export const ProjectSidebar = memo(function ProjectSidebar() {
     setRenaming(null);
     setConfirming(null);
   };
-  const newProjectTitle = "폴더를 골라 새 프로젝트로 엽니다 (여러 개 선택 가능)";
+  const newProjectTitle = t("sidebar.newProjectTitle");
   const newChatBlocked = !active;
-  const newChatTitle = active
-    ? `${active.name} 프로젝트에서 새 대화를 엽니다`
-    : "프로젝트를 먼저 열어야 새 대화를 시작할 수 있습니다";
+  const newChatTitle = active ? t("sidebar.newChatIn", { name: active.name }) : t("sidebar.newChatBlocked");
   const anyRunning = runningChats.size > 0;
 
   if (collapsed) {
     return (
       <aside
         ref={aside}
-        aria-label="프로젝트와 대화"
+        aria-label={t("sidebar.aria")}
         className="flex w-[52px] shrink-0 flex-col items-center border-r border-line bg-chassis"
       >
         <div className="flex h-11 w-full shrink-0 items-center justify-center border-b border-line">
@@ -331,30 +411,32 @@ export const ProjectSidebar = memo(function ProjectSidebar() {
           <h1 className="sr-only">Multi Chat</h1>
         </div>
         <div className="flex shrink-0 flex-col items-center gap-1 pt-2">
-          <IconButton
-            label="사이드바 펼치기 (대화 목록 보기)"
-            data-sidebar-toggle
-            aria-expanded={false}
-            onClick={onToggle}
-          >
+          <IconButton label={t("sidebar.expand")} data-sidebar-toggle aria-expanded={false} onClick={onToggle}>
             <PanelLeftOpen />
           </IconButton>
           <button
             type="button"
-            aria-label={newChatBlocked ? newChatTitle : "새 대화"}
-            title={newChatBlocked ? newChatTitle : "새 대화"}
+            aria-label={newChatBlocked ? newChatTitle : t("common.newChat")}
+            title={newChatBlocked ? newChatTitle : t("common.newChat")}
             disabled={newChatBlocked}
             onClick={startChat}
             className={clsx(newChatClass, "inline-flex size-7 shrink-0 justify-center")}
           >
             <SquarePen />
           </button>
-          <IconButton label="새 프로젝트 (폴더 열기)" onClick={() => void newProject()}>
+          <IconButton label={t("sidebar.newProjectRail")} onClick={() => void newProject()}>
             <FolderPlus />
+          </IconButton>
+          <IconButton
+            label={t("sidebar.searchShortcut", { key: isMac ? "⌘K" : "Ctrl+K" })}
+            aria-keyshortcuts="Control+K Meta+K"
+            onClick={focusSearch}
+          >
+            <Search />
           </IconButton>
           {projects.length > 0 && <span aria-hidden className="my-1.5 h-px w-5 bg-line" />}
         </div>
-        <nav aria-label="프로젝트 목록" className="min-h-0 w-full flex-1 overflow-y-auto pb-2">
+        <nav aria-label={t("sidebar.projectList")} className="min-h-0 w-full flex-1 overflow-y-auto pb-2">
           <ul onKeyDown={moveInList} onFocus={trackFocus} className="flex flex-col items-center gap-1">
             {projects.map((p, i) => {
               const isActive = p.id === activeId;
@@ -369,8 +451,8 @@ export const ProjectSidebar = memo(function ProjectSidebar() {
                     data-row-key={projectKey(p.id)}
                     tabIndex={projectKey(p.id) === tabTarget ? 0 : -1}
                     aria-current={isActive ? "true" : undefined}
-                    aria-label={`${p.name}${running ? ", 응답 중" : ""}`}
-                    title={`${p.name}${running ? " (응답 중)" : ""}\n${p.dirs.join("\n")}`}
+                    aria-label={running ? t("sidebar.railAriaRunning", { name: p.name }) : p.name}
+                    title={`${running ? t("sidebar.railTitleRunning", { name: p.name }) : p.name}\n${p.dirs.join("\n")}`}
                     onClick={() => select(p.id)}
                     className={clsx(
                       "relative flex size-9 items-center justify-center rounded-md text-[12.5px] -outline-offset-2 transition-colors duration-[120ms]",
@@ -394,13 +476,13 @@ export const ProjectSidebar = memo(function ProjectSidebar() {
   return (
     <aside
       ref={aside}
-      aria-label="프로젝트와 대화"
+      aria-label={t("sidebar.aria")}
       className="flex w-[280px] shrink-0 flex-col border-r border-line bg-chassis"
     >
       <div className="flex h-11 shrink-0 items-center gap-1.5 border-b border-line pr-2 pl-3.5">
         <AppMark />
         <h1 className="min-w-0 flex-1 truncate text-[13.5px] font-semibold tracking-[-0.01em] text-fg">Multi Chat</h1>
-        <IconButton label="사이드바 접기" data-sidebar-toggle aria-expanded onClick={onToggle}>
+        <IconButton label={t("sidebar.collapse")} data-sidebar-toggle aria-expanded onClick={onToggle}>
           <PanelLeftClose />
         </IconButton>
       </div>
@@ -413,72 +495,285 @@ export const ProjectSidebar = memo(function ProjectSidebar() {
           onClick={startChat}
           className={clsx(newChatClass, "flex h-8 w-full gap-2 px-2.5 text-[13px]")}
         >
-          <SquarePen />새 대화
+          <SquarePen />
+          {t("common.newChat")}
         </button>
+        <div role="search" className="relative mt-1.5">
+          <Search aria-hidden className="pointer-events-none absolute top-2 left-2.5 size-4 text-fg-3" />
+          <input
+            ref={searchInput}
+            type="text"
+            value={query}
+            spellCheck={false}
+            autoComplete="off"
+            placeholder={t("sidebar.search")}
+            aria-label={t("sidebar.searchAria")}
+            aria-keyshortcuts="Control+K Meta+K"
+            title={t("sidebar.searchTitle", { key: isMac ? "⌘K" : "Ctrl+K" })}
+            onChange={(e) => setQuery(e.currentTarget.value)}
+            onKeyDown={(e) => {
+              // 한글 조합 중의 Enter·화살표는 글자를 확정하는 키다 — 검색 동작으로 받지 않는다.
+              if (e.nativeEvent.isComposing) return;
+              if (e.key === "Escape" && query) {
+                e.preventDefault();
+                e.stopPropagation();
+                setQuery("");
+              } else if (e.key === "ArrowDown" && results.length) {
+                e.preventDefault();
+                focusRow(searchKey(searchTab ?? results[0].chat.id));
+              } else if (e.key === "Enter" && results.length) {
+                e.preventDefault();
+                useApp.getState().openChat(results[0].chat.id);
+              }
+            }}
+            className={clsx(fieldClass, "pr-8 pl-8")}
+          />
+          {query && (
+            <button
+              type="button"
+              aria-label={t("sidebar.clearSearch")}
+              title={t("sidebar.clearSearchEsc")}
+              onClick={clearSearch}
+              className="absolute top-1 right-1 inline-flex size-6 items-center justify-center rounded text-fg-3 hover:bg-raised hover:text-fg"
+            >
+              <X className="size-3.5" />
+            </button>
+          )}
+        </div>
       </div>
 
-      <div className="flex shrink-0 items-center gap-2 pt-3.5 pr-2 pb-1 pl-3.5">
-        <h2 className="min-w-0 flex-1 text-xs font-medium text-fg-3">
-          프로젝트 <span className="tabular-nums">{projects.length}</span>
-        </h2>
-        <button
-          type="button"
-          title={newProjectTitle}
-          onClick={() => void newProject()}
-          className="flex h-6 shrink-0 items-center gap-1.5 rounded px-1.5 text-xs text-fg-3 transition-colors duration-[120ms] hover:bg-raised hover:text-fg"
-        >
-          <FolderPlus className="size-3.5 shrink-0" />새 프로젝트
-        </button>
-      </div>
-      <nav aria-label="프로젝트와 대화 목록" className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
-        {projects.length === 0 ? (
-          <div className="px-1.5 py-1">
-            <p className="text-[13px] leading-5 break-keep text-fg-3">
-              아직 연 프로젝트가 없습니다. 폴더를 열면 여기에 쌓이고, 대화는 프로젝트마다 따로 저장됩니다.
-            </p>
-            <Button size="sm" className="mt-2.5" onClick={() => void newProject()}>
-              <FolderPlus className="size-3.5" />
-              폴더 열기
-            </Button>
+      {searching ? (
+        <SearchResults
+          query={q}
+          results={results}
+          pending={deep && !body}
+          failed={!!body?.failed}
+          deep={deep}
+          projects={projects}
+          activeChat={activeChat}
+          runningChats={runningChats}
+          now={now}
+          tabTarget={searchTab}
+          onFocus={trackFocus}
+          onLeaveUp={() => searchInput.current?.focus()}
+          onExit={clearSearch}
+        />
+      ) : (
+        <>
+          <div className="flex shrink-0 items-center gap-2 pt-3.5 pr-2 pb-1 pl-3.5">
+            <h2 className="min-w-0 flex-1 text-xs font-medium text-fg-3">
+              {rich("sidebar.projects", { n: <span className="tabular-nums">{projects.length}</span> })}
+            </h2>
+            <button
+              type="button"
+              title={newProjectTitle}
+              onClick={() => void newProject()}
+              className="flex h-6 shrink-0 items-center gap-1.5 rounded px-1.5 text-xs text-fg-3 transition-colors duration-[120ms] hover:bg-raised hover:text-fg"
+            >
+              <FolderPlus className="size-3.5 shrink-0" />
+              {t("sidebar.newProject")}
+            </button>
           </div>
-        ) : (
-          <ul onKeyDown={(e) => moveInList(e, setOpen)} onFocus={trackFocus} className="flex flex-col gap-0.5">
-            {groups.map((g, i) => (
-              <ProjectGroup
-                key={g.project.id}
-                group={g}
-                summary={summaries[i]}
-                now={now}
-                active={g.project.id === activeId}
-                activeChat={activeChat}
-                chatLoading={chatLoading}
-                runningChats={runningChats}
-                removable={projects.length > 1}
-                neighbor={(projects[i + 1] ?? projects[i - 1])?.id ?? null}
-                tabTarget={tabTarget}
-                modeOf={modeOf}
-                onMode={setMode}
-                onSelect={() => select(g.project.id)}
-                onOpen={(open) => setOpen(g.project.id, open)}
-                onFull={(full) => setUnfolded((u) => ({ ...u, [g.project.id]: full }))}
-              />
-            ))}
-          </ul>
-        )}
-      </nav>
+          <nav aria-label={t("sidebar.listAria")} className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
+            {projects.length === 0 ? (
+              <div className="px-1.5 py-1">
+                <p className="text-[13px] leading-5 break-keep text-fg-3">{t("sidebar.empty")}</p>
+                <Button size="sm" className="mt-2.5" onClick={() => void newProject()}>
+                  <FolderPlus className="size-3.5" />
+                  {t("common.openFolder")}
+                </Button>
+              </div>
+            ) : (
+              <ul onKeyDown={(e) => moveInList(e, setOpen)} onFocus={trackFocus} className="flex flex-col gap-0.5">
+                {groups.map((g, i) => (
+                  <ProjectGroup
+                    key={g.project.id}
+                    group={g}
+                    summary={summaries[i]}
+                    now={now}
+                    active={g.project.id === activeId}
+                    activeChat={activeChat}
+                    chatLoading={chatLoading}
+                    runningChats={runningChats}
+                    removable={projects.length > 1}
+                    neighbor={(projects[i + 1] ?? projects[i - 1])?.id ?? null}
+                    tabTarget={tabTarget}
+                    modeOf={modeOf}
+                    onMode={setMode}
+                    onSelect={() => select(g.project.id)}
+                    onOpen={(open) => setOpen(g.project.id, open)}
+                    onFull={(full) => setUnfolded((u) => ({ ...u, [g.project.id]: full }))}
+                  />
+                ))}
+              </ul>
+            )}
+          </nav>
+        </>
+      )}
 
       {/* 두 문구를 한 칸에 겹쳐 두고 안 쓰는 쪽만 숨긴다 — 응답이 시작되고 끝날 때 높이가 늘 같다. */}
       <div className="grid shrink-0 border-t border-line px-3.5 py-3 text-xs leading-[18px] break-keep text-fg-3">
         <p className={clsx("[grid-area:1/1]", !anyRunning && "invisible")} aria-hidden={!anyRunning}>
-          응답 중에도 다른 대화나 프로젝트로 옮길 수 있습니다. 답변은 질문한 대화에 계속 쌓입니다.
+          {t("sidebar.footRunning")}
         </p>
         <p className={clsx("[grid-area:1/1]", anyRunning && "invisible")} aria-hidden={anyRunning}>
-          폴더를 이 창에 끌어다 놓아도 프로젝트로 열립니다.
+          {t("sidebar.footDrop")}
         </p>
       </div>
     </aside>
   );
 });
+
+/** 검색어와 맞은 곳을 한 단계 밝게 칠한다 (무채색 — 색은 에이전트의 것이다). */
+function Marked({ text, query }: { text: string; query: string }) {
+  const m = splitMatch(text, query);
+  if (!m) return <>{text}</>;
+  return (
+    <>
+      {m.before}
+      <mark className="rounded-[2px] bg-fg/20 text-fg">{m.match}</mark>
+      {m.after}
+    </>
+  );
+}
+
+/**
+ * 검색 결과 — 프로젝트를 가리지 않고 한 줄로 늘어놓는다. 줄마다 대화 이름, 어느 프로젝트인지, 맞은 곳 앞뒤 한 토막.
+ * 누르면 그 대화가 열린다 (다른 프로젝트의 대화면 그 프로젝트로 옮겨 간다). 검색어는 지우기 전까지 남아 다른 결과도 이어서 볼 수 있다.
+ * ↑↓ 로 옮기고, 첫 줄에서 ↑ 는 검색 칸으로, Esc 는 검색을 끝낸다.
+ */
+function SearchResults({
+  query,
+  results,
+  pending,
+  failed,
+  deep,
+  projects,
+  activeChat,
+  runningChats,
+  now,
+  tabTarget,
+  onFocus,
+  onLeaveUp,
+  onExit,
+}: {
+  query: string;
+  results: SearchResult[];
+  /** 대화 내용에서 아직 찾는 중인지. */
+  pending: boolean;
+  /** 대화 내용 검색이 실패했는지 (제목·마지막 질문 결과만 있다). */
+  failed: boolean;
+  /** 내용까지 찾을 만큼 검색어가 긴지. */
+  deep: boolean;
+  projects: Project[];
+  activeChat: string | null;
+  runningChats: Set<string>;
+  now: number;
+  tabTarget: string | null;
+  onFocus: (e: FocusEvent<HTMLUListElement>) => void;
+  onLeaveUp: () => void;
+  onExit: () => void;
+}) {
+  const t = useT();
+  const names = useMemo(() => new Map(projects.map((p) => [p.id, p.name])), [projects]);
+  const note = "px-1.5 text-xs leading-[18px] break-keep text-fg-3";
+  return (
+    <>
+      <div className="flex h-6 shrink-0 items-center gap-2 pr-3.5 pl-3.5 mt-3.5 mb-1">
+        <h2 aria-live="polite" className="min-w-0 flex-1 text-xs font-medium text-fg-3">
+          {rich("sidebar.results", { n: <span className="tabular-nums">{results.length}</span> })}
+        </h2>
+        {pending && (
+          <span className="flex shrink-0 items-center gap-1.5 text-xs text-fg-3">
+            <LoaderCircle aria-hidden className="size-3 animate-spin" />
+            {t("sidebar.searchingBody")}
+          </span>
+        )}
+      </div>
+      <nav aria-label={t("sidebar.resultsAria")} className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
+        {results.length === 0 ? (
+          <p className="px-1.5 py-1 text-[13px] leading-5 break-keep text-fg-3">
+            {pending ? t("sidebar.searchingLong") : t("sidebar.noMatch", { query })}
+          </p>
+        ) : (
+          <ul
+            onFocus={onFocus}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                onExit();
+              } else if (e.key === "ArrowUp" && e.target === e.currentTarget.querySelector("[data-row-key]")) {
+                e.preventDefault();
+                onLeaveUp();
+              } else moveInList(e);
+            }}
+            className="flex flex-col gap-0.5"
+          >
+            {results.map((r) => {
+              const c = r.chat;
+              const current = c.id === activeChat;
+              const running = runningChats.has(c.id);
+              const title = oneLine(c.title) || t("export.untitled");
+              const project = names.get(c.projectId) ?? "";
+              return (
+                <li
+                  key={c.id}
+                  className={clsx(
+                    "rounded-md transition-colors duration-[120ms]",
+                    current ? "bg-raised" : "hover:bg-screen",
+                  )}
+                >
+                  <button
+                    type="button"
+                    data-row-key={searchKey(c.id)}
+                    tabIndex={c.id === tabTarget ? 0 : -1}
+                    aria-current={current ? "true" : undefined}
+                    title={t("sidebar.resultTitle", { title, project, time: fullTime(c.updatedAt) })}
+                    onClick={() => useApp.getState().openChat(c.id)}
+                    className="group block w-full scroll-mt-2 rounded-md py-1.5 pr-2.5 pl-3 text-left -outline-offset-2"
+                  >
+                    <span className="flex items-baseline gap-2">
+                      <span
+                        className={clsx(
+                          "min-w-0 flex-1 truncate text-[13px]",
+                          current ? "font-medium text-fg" : "text-fg-2 group-hover:text-fg",
+                        )}
+                      >
+                        <Marked text={title} query={query} />
+                      </span>
+                      <span className="shrink-0 text-xs text-fg-3 tabular-nums">
+                        {running ? (
+                          <span className="inline-flex items-center gap-1.5 text-fg-2">
+                            {t("status.running")}
+                            <LiveCursor className="h-3 w-1.5" />
+                          </span>
+                        ) : (
+                          <time dateTime={new Date(c.updatedAt).toISOString()}>{relativeTime(c.updatedAt, now)}</time>
+                        )}
+                      </span>
+                    </span>
+                    <span className="mt-0.5 line-clamp-2 text-xs leading-[18px] [overflow-wrap:anywhere] text-fg-3">
+                      <span className="font-medium text-fg-2">{project}</span>
+                      {r.snippet && (
+                        <>
+                          <span aria-hidden> · </span>
+                          <Marked text={r.snippet} query={query} />
+                        </>
+                      )}
+                    </span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+        {failed && <p className={clsx(note, "pt-2")}>{t("sidebar.bodyFailed")}</p>}
+        {!deep && <p className={clsx(note, "pt-2")}>{t("sidebar.minChars")}</p>}
+      </nav>
+    </>
+  );
+}
 
 type RowMode = "view" | "rename" | "confirm";
 
@@ -518,6 +813,7 @@ function ProjectGroup({
   onOpen: (open: boolean) => void;
   onFull: (full: boolean) => void;
 }) {
+  const t = useT();
   const p = g.project;
   const listId = useId();
   const hidden = g.all.length - g.shown.length;
@@ -541,7 +837,11 @@ function ProjectGroup({
         onMode={(m) => onMode(projectKey(p.id), m)}
       />
       {g.open && (
-        <ul id={listId} aria-label={`${p.name} 대화`} className="flex flex-col gap-px pt-px pb-2">
+        <ul
+          id={listId}
+          aria-label={t("sidebar.groupAria", { name: p.name })}
+          className="flex flex-col gap-px pt-px pb-2"
+        >
           {g.draft && <DraftRow projectId={p.id} tabbable={draftKey(p.id) === tabTarget} />}
           {g.shown.map((c, i) => {
             const current = c.id === activeChat;
@@ -576,7 +876,7 @@ function ProjectGroup({
                 }}
                 className="flex h-7 w-full scroll-mt-16 items-center rounded-md pr-2.5 pl-9 text-left text-xs text-fg-3 -outline-offset-2 transition-colors duration-[120ms] hover:bg-screen hover:text-fg"
               >
-                {g.full ? `최근 ${RECENT}개만 보기` : `이전 대화 ${hidden}개 더 보기`}
+                {g.full ? t("sidebar.recentOnly", { n: RECENT }) : tn("sidebar.showOlder", hidden)}
               </button>
             </li>
           )}
@@ -619,6 +919,7 @@ function ProjectRow({
   onOpen: (open: boolean) => void;
   onMode: (m: RowMode) => void;
 }) {
+  const t = useT();
   const { renameProject, removeProject } = useApp.getState();
   const cancelled = useRef(false);
   /** 이름 입력에 지금 적힌 값 — 줄이 갑자기 사라질 때(창이 좁아져 접힘 등) 저장하려고 들고 있는다. */
@@ -647,11 +948,7 @@ function ProjectRow({
   const surface = active && !open ? "bg-raised" : "hover:bg-screen";
   // 답을 받는 대화가 있는 프로젝트는 제거할 수 없다 (스토어가 거절한다).
   const removeBlocked = !removable || running;
-  const removeLabel = !removable
-    ? "프로젝트가 하나뿐이라 제거할 수 없습니다"
-    : running
-      ? "응답 중인 대화가 있는 프로젝트는 제거할 수 없습니다"
-      : "프로젝트 목록에서 제거 (폴더는 지우지 않음)";
+  const removeLabel = !removable ? t("pmenu.onlyOne") : running ? t("sidebar.busyProject") : t("pmenu.removeTitle");
   // 대화 목록을 길게 내려도 어느 프로젝트인지 보이도록 프로젝트 줄은 목록 위쪽에 붙어 있는다.
   const stuck = "sticky top-0 z-[1] bg-chassis";
 
@@ -671,8 +968,8 @@ function ProjectRow({
             name="name"
             autoFocus
             defaultValue={p.name}
-            aria-label="프로젝트 이름"
-            title="Enter 로 저장, Esc 로 취소"
+            aria-label={t("common.projectName")}
+            title={t("common.renameHint")}
             className={fieldClass}
             onFocus={(e) => {
               cancelled.current = false;
@@ -723,8 +1020,8 @@ function ProjectRow({
             {p.name}
           </p>
           <p id={`${ids}-desc`} className="mt-0.5 text-xs leading-[18px] break-keep text-fg-3">
-            목록에서만 빠지고 폴더는 그대로 남습니다.
-            {count > 0 && ` 저장된 대화 ${count}개도 함께 지워집니다.`}
+            {t("sidebar.removeNote")}
+            {count > 0 && tn("common.chatsDeleted", count)}
           </p>
           <div className="mt-2 flex gap-1.5">
             <Button
@@ -740,10 +1037,10 @@ function ProjectRow({
                 if (neighbor) focusRow(projectKey(neighbor));
               }}
             >
-              목록에서 제거
+              {t("common.removeFromList")}
             </Button>
             <Button size="sm" variant="ghost" onClick={backToRow}>
-              취소
+              {t("common.cancel")}
             </Button>
           </div>
         </div>
@@ -764,11 +1061,7 @@ function ProjectRow({
           aria-current={active && !open ? "true" : undefined}
           // Enter 가 목록을 펴고 접는 줄(지금 프로젝트)에만 aria-expanded. 다른 프로젝트는 Enter 로 옮겨 간다.
           aria-expanded={active && expandable ? open : undefined}
-          aria-description={
-            !active && expandable
-              ? "Enter 로 이 프로젝트로 옮겨 갑니다. 오른쪽·왼쪽 화살표로 대화 목록을 펴고 접습니다."
-              : undefined
-          }
+          aria-description={!active && expandable ? t("sidebar.rowDesc") : undefined}
           data-expanded={expandable ? String(open) : undefined}
           aria-controls={open ? listId : undefined}
           aria-keyshortcuts={removeBlocked ? "F2" : "F2 Delete"}
@@ -802,7 +1095,7 @@ function ProjectRow({
               {/* 목록이 펴져 있으면 시각과 응답 중 표시는 대화 줄이 맡는다 — 같은 말을 두 번 적지 않는다. */}
               {open ? null : running ? (
                 <span className="inline-flex items-center gap-1.5 text-fg-2">
-                  응답 중
+                  {t("status.running")}
                   <LiveCursor className="h-3 w-1.5" />
                 </span>
               ) : summary?.lastAt != null ? (
@@ -815,8 +1108,8 @@ function ProjectRow({
             {extra > 0 && <ExtraDirs count={extra} />}
             {count > 0 && (
               <span className="ml-auto shrink-0 pl-1 tabular-nums">
-                <span aria-hidden>대화 {count}</span>
-                <span className="sr-only">저장된 대화 {count}개</span>
+                <span aria-hidden>{tn("sidebar.chatCount", count)}</span>
+                <span className="sr-only">{tn("sidebar.chatCountSr", count)}</span>
               </span>
             )}
           </span>
@@ -833,8 +1126,8 @@ function ProjectRow({
           <button
             type="button"
             tabIndex={-1}
-            aria-label={open ? `${p.name} 대화 목록 접기` : `${p.name} 대화 목록 펴기`}
-            title={open ? "대화 목록 접기 (←)" : "대화 목록 펴기 (→)"}
+            aria-label={t(open ? "sidebar.collapseChatsAria" : "sidebar.expandChatsAria", { name: p.name })}
+            title={open ? t("sidebar.collapseChats") : t("sidebar.expandChats")}
             onClick={() => onOpen(!open)}
             className="absolute top-[7px] left-1 inline-flex size-5 items-center justify-center rounded text-fg-3 -outline-offset-2 hover:bg-raised-2 hover:text-fg"
           >
@@ -842,7 +1135,7 @@ function ProjectRow({
           </button>
         )}
         <span className="absolute top-1.5 right-1.5 flex opacity-0 group-hover:opacity-100 group-has-[:focus-visible]:opacity-100">
-          <RowAction label="이름 바꾸기 (F2)" onClick={() => onMode("rename")}>
+          <RowAction label={t("sidebar.renameF2")} onClick={() => onMode("rename")}>
             <Pencil />
           </RowAction>
           <RowAction
@@ -867,6 +1160,7 @@ const chatRowClass =
  * 저장된 것이 없으니 이름 바꾸기·지우기는 없고, 누르면 전송창으로 간다.
  */
 function DraftRow({ projectId, tabbable }: { projectId: string; tabbable: boolean }) {
+  const t = useT();
   return (
     <li className="rounded-md bg-raised">
       <button
@@ -875,12 +1169,12 @@ function DraftRow({ projectId, tabbable }: { projectId: string; tabbable: boolea
         data-row-key={draftKey(projectId)}
         tabIndex={tabbable ? 0 : -1}
         aria-current="true"
-        title="아직 질문하지 않은 새 대화입니다. 첫 질문을 보내면 목록에 저장됩니다"
+        title={t("sidebar.draftTitle")}
         onClick={focusComposer}
         className={chatRowClass}
       >
-        <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-fg">새 대화</span>
-        <span className="shrink-0 text-xs text-fg-3">질문 전</span>
+        <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-fg">{t("common.newChat")}</span>
+        <span className="shrink-0 text-xs text-fg-3">{t("sidebar.draftTag")}</span>
       </button>
     </li>
   );
@@ -911,7 +1205,8 @@ function ChatRow({
   mode: RowMode;
   onMode: (m: RowMode) => void;
 }) {
-  const { openChat, renameChat, deleteChat } = useApp.getState();
+  const t = useT();
+  const { openChat, renameChat, deleteChat, exportChat } = useApp.getState();
   const cancelled = useRef(false);
   /** 이름 입력에 지금 적힌 값 — 줄이 갑자기 사라질 때(목록·사이드바 접힘 등) 저장하려고 들고 있는다. */
   const typed = useRef<string | null>(null);
@@ -932,9 +1227,9 @@ function ChatRow({
     onMode("view");
     focusRow(key);
   };
-  const title = oneLine(chat.title) || "이름 없는 대화";
+  const title = oneLine(chat.title) || t("export.untitled");
   // 답을 받는 중인 대화는 지울 수 없다 (스토어가 거절한다). 다른 대화로 옮기는 것은 언제든 된다.
-  const deleteLabel = running ? "응답 중인 대화는 지울 수 없습니다" : "대화 지우기";
+  const deleteLabel = running ? t("sidebar.chatBusy") : t("sidebar.deleteChat");
 
   if (mode === "rename") {
     return (
@@ -953,8 +1248,8 @@ function ChatRow({
             autoFocus
             maxLength={120}
             defaultValue={oneLine(chat.title)}
-            aria-label="대화 이름"
-            title="Enter 로 저장, Esc 로 취소"
+            aria-label={t("sidebar.chatName")}
+            title={t("common.renameHint")}
             className={fieldClass}
             onFocus={(e) => {
               cancelled.current = false;
@@ -1004,7 +1299,7 @@ function ChatRow({
             {title}
           </p>
           <p id={`${ids}-desc`} className="mt-0.5 text-xs leading-[18px] break-keep text-fg-3">
-            이 대화의 질문과 답변이 모두 지워집니다. 되돌릴 수 없습니다.
+            {t("sidebar.deleteNote")}
           </p>
           <div className="mt-2 flex gap-1.5">
             <Button
@@ -1020,10 +1315,10 @@ function ChatRow({
                 focusRow(neighbor);
               }}
             >
-              대화 지우기
+              {t("sidebar.deleteChat")}
             </Button>
             <Button size="sm" variant="ghost" onClick={backToRow}>
-              취소
+              {t("common.cancel")}
             </Button>
           </div>
         </div>
@@ -1045,14 +1340,21 @@ function ChatRow({
         tabIndex={tabbable ? 0 : -1}
         aria-current={current ? "true" : undefined}
         aria-busy={loading || undefined}
-        aria-keyshortcuts={running ? "F2" : "F2 Delete"}
-        title={`${title}\n${running ? "응답 중, " : ""}질문 ${chat.asks}개, 마지막 질문 ${fullTime.format(chat.updatedAt)}`}
+        aria-keyshortcuts={running ? "F2 Control+E Meta+E" : "F2 Delete Control+E Meta+E"}
+        title={tn("sidebar.chatTitle", chat.asks, {
+          title,
+          running: running ? t("sidebar.chatTitleRunning") : "",
+          time: fullTime(chat.updatedAt),
+        })}
         onClick={() => openChat(chat.id)}
-        // 줄 동작은 Tab 자리를 차지하지 않고 단축키로: F2 = 이름 바꾸기, Delete = 지우기.
+        // 줄 동작은 Tab 자리를 차지하지 않고 단축키로: F2 = 이름 바꾸기, Delete = 지우기, Ctrl+E = 마크다운으로 내보내기.
         onKeyDown={(e) => {
           if (e.key === "F2") {
             e.preventDefault();
             onMode("rename");
+          } else if (isExportKey(e)) {
+            e.preventDefault();
+            void exportChat(chat.id);
           } else if (isDeleteKey(e)) {
             e.preventDefault();
             if (!running) onMode("confirm");
@@ -1069,18 +1371,18 @@ function ChatRow({
         >
           {title}
         </span>
-        {/* 줄에 포인터를 올리면(또는 키보드로 들어오면) 이 자리에 이름 바꾸기·지우기 버튼이 나온다 */}
-        <span className="min-w-11 shrink-0 text-right text-xs text-fg-3 tabular-nums group-hover:invisible group-has-[:focus-visible]:invisible">
+        {/* 줄에 포인터를 올리면(또는 키보드로 들어오면) 이 자리에 내보내기·이름 바꾸기·지우기 버튼이 나온다 — 버튼 셋의 폭만큼 자리를 넓혀 이름과 겹치지 않게 한다 */}
+        <span className="min-w-11 shrink-0 text-right text-xs text-fg-3 tabular-nums group-hover:invisible group-hover:min-w-[68px] group-has-[:focus-visible]:invisible group-has-[:focus-visible]:min-w-[68px]">
           {running ? (
             <span className="inline-flex items-center gap-1.5 text-fg-2">
-              응답 중
+              {t("status.running")}
               <LiveCursor className="h-3 w-1.5" />
             </span>
           ) : loading ? (
             // 파일은 대개 곧바로 읽힌다 — 오래 걸릴 때만 보이게 조금 늦게 나타난다.
             <span className="inline-flex opacity-100 transition-opacity delay-200 duration-150 starting:opacity-0">
               <LoaderCircle aria-hidden className="size-3.5 animate-spin" />
-              <span className="sr-only">불러오는 중</span>
+              <span className="sr-only">{t("sidebar.loading")}</span>
             </span>
           ) : (
             <time dateTime={new Date(chat.updatedAt).toISOString()}>{relativeTime(chat.updatedAt, now)}</time>
@@ -1088,7 +1390,13 @@ function ChatRow({
         </span>
       </button>
       <span className="absolute top-1 right-1.5 flex opacity-0 group-hover:opacity-100 group-has-[:focus-visible]:opacity-100">
-        <RowAction label="이름 바꾸기 (F2)" onClick={() => onMode("rename")}>
+        <RowAction
+          label={t("sidebar.exportMd", { key: isMac ? "⌘E" : "Ctrl+E" })}
+          onClick={() => void exportChat(chat.id)}
+        >
+          <FileDown />
+        </RowAction>
+        <RowAction label={t("sidebar.renameF2")} onClick={() => onMode("rename")}>
           <Pencil />
         </RowAction>
         <RowAction
@@ -1103,7 +1411,7 @@ function ChatRow({
   );
 }
 
-/** 줄 위에 떠 있는 동작 버튼. 마우스용이라 Tab 자리는 차지하지 않는다 (키보드는 F2·Delete). */
+/** 줄 위에 떠 있는 동작 버튼. 마우스용이라 Tab 자리는 차지하지 않는다 (키보드는 F2·Delete·Ctrl+E). */
 function RowAction({
   label,
   onClick,

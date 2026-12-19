@@ -5,6 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::{tr, trf};
+
 const SERVICE: &str = "dev.multichat.desktop";
 
 /// 환경 변수 이름 규칙: 영문·숫자·밑줄, 숫자로 시작하지 않음.
@@ -17,10 +19,17 @@ pub fn valid_name(name: &str) -> bool {
 
 fn entry(name: &str) -> Result<keyring::Entry, String> {
     if !valid_name(name) {
-        return Err(format!("환경 변수 이름이 올바르지 않습니다: {name}"));
+        return Err(trf!(
+            "환경 변수 이름이 올바르지 않습니다: {name}",
+            "Invalid environment variable name: {name}"
+        ));
     }
-    keyring::Entry::new(SERVICE, name)
-        .map_err(|e| format!("자격 증명 저장소를 열 수 없습니다: {e}"))
+    keyring::Entry::new(SERVICE, name).map_err(|e| {
+        trf!(
+            "자격 증명 저장소를 열 수 없습니다: {e}",
+            "Couldn't open the credential store: {e}"
+        )
+    })
 }
 
 /// 저장된 값. 없으면 Ok(None), 저장소 자체를 못 읽으면 Err (조용히 넘기지 않도록 호출부가 알린다).
@@ -93,18 +102,22 @@ pub fn secret_status(queries: Vec<SecretQuery>) -> Vec<SecretStatus> {
 pub fn set_secret(name: String, value: String) -> Result<(), String> {
     let value = value.trim();
     if value.is_empty() {
-        return Err("빈 값은 저장할 수 없습니다".into());
+        return Err(tr(
+            "빈 값은 저장할 수 없습니다",
+            "An empty value can't be saved",
+        )
+        .into());
     }
     entry(&name)?
         .set_password(value)
-        .map_err(|e| format!("저장 실패: {e}"))
+        .map_err(|e| trf!("저장 실패: {e}", "Save failed: {e}"))
 }
 
 #[tauri::command(async)]
 pub fn delete_secret(name: String) -> Result<(), String> {
     match entry(&name)?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(e) => Err(format!("삭제 실패: {e}")),
+        Err(e) => Err(trf!("삭제 실패: {e}", "Delete failed: {e}")),
     }
 }
 

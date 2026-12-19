@@ -4,6 +4,7 @@ import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import clsx from "clsx";
 import { ArrowUpToLine, ChevronDown, FolderInput, FolderOpen, Pencil, Trash2, X } from "lucide-react";
 import { pickFolders } from "@/lib/bridge";
+import { rich, tn, useT } from "@/lib/i18n";
 import { projectRunning, useApp } from "@/lib/store";
 import { Button, fieldClass, floatClass } from "./ui";
 
@@ -22,6 +23,7 @@ const footButton =
  * 이름 바꾸기 · 폴더 추가 · 작업 폴더 지정 · 폴더 빼기 · 목록에서 제거.
  */
 export function ProjectMenu() {
+  const t = useT();
   const projects = useApp((s) => s.projects);
   const activeId = useApp((s) => s.activeProject);
   const busy = useApp((s) => (s.activeProject ? projectRunning(s, s.activeProject) : false));
@@ -118,7 +120,7 @@ export function ProjectMenu() {
     return (
       <button type="button" onClick={() => void pick("open")} className={clsx(triggerClass, "text-fg-2 hover:text-fg")}>
         <FolderOpen className="size-4 shrink-0 text-fg-3" />
-        <span className="truncate font-medium">폴더 열기</span>
+        <span className="truncate font-medium">{t("common.openFolder")}</span>
       </button>
     );
   }
@@ -141,7 +143,7 @@ export function ProjectMenu() {
         type="button"
         aria-haspopup="dialog"
         aria-expanded={open}
-        title={`이 프로젝트의 폴더\n${active.dirs.join("\n")}`}
+        title={t("pmenu.foldersTitle", { dirs: active.dirs.join("\n") })}
         onClick={() => {
           opener.current = trigger.current;
           setOpen((v) => !v);
@@ -153,7 +155,7 @@ export function ProjectMenu() {
         {extra > 0 && (
           <span className="shrink-0 text-xs text-fg-3 tabular-nums">
             <span aria-hidden>+{extra}</span>
-            <span className="sr-only">추가 폴더 {extra}개</span>
+            <span className="sr-only">{tn("common.extraDirs", extra)}</span>
           </span>
         )}
         <ChevronDown className="size-3.5 shrink-0 text-fg-3" />
@@ -163,7 +165,7 @@ export function ProjectMenu() {
         <div
           ref={panel}
           role="dialog"
-          aria-label={`${active.name} 프로젝트`}
+          aria-label={t("pmenu.aria", { name: active.name })}
           tabIndex={-1}
           className={clsx(
             "absolute top-full left-0 z-40 mt-1.5 w-[420px] max-w-[calc(100vw-80px)] p-1 focus:outline-none",
@@ -185,8 +187,8 @@ export function ProjectMenu() {
                   name="name"
                   autoFocus
                   defaultValue={active.name}
-                  aria-label="프로젝트 이름"
-                  title="Enter 로 저장, Esc 로 취소"
+                  aria-label={t("common.projectName")}
+                  title={t("common.renameHint")}
                   onFocus={(e) => e.currentTarget.select()}
                   className={clsx(fieldClass, "-ml-1.5")}
                 />
@@ -197,7 +199,7 @@ export function ProjectMenu() {
               </p>
             )}
             <MiniButton
-              label={renaming ? "이름 바꾸기 취소" : "이름 바꾸기"}
+              label={renaming ? t("common.renameCancel") : t("common.rename")}
               data-rename-toggle
               onClick={() => setRenaming((v) => !v)}
             >
@@ -206,7 +208,7 @@ export function ProjectMenu() {
           </div>
 
           <p className={sectionLabel}>
-            폴더 <span className="tabular-nums">{active.dirs.length}</span>
+            {rich("pmenu.folders", { n: <span className="tabular-nums">{active.dirs.length}</span> })}
           </p>
           <ul>
             {active.dirs.map((d, i) => (
@@ -218,11 +220,11 @@ export function ProjectMenu() {
                   {d}
                 </span>
                 {i === 0 ? (
-                  <span className="shrink-0 text-xs text-fg-3">작업 폴더</span>
+                  <span className="shrink-0 text-xs text-fg-3">{t("common.workDir")}</span>
                 ) : (
                   <span className="flex shrink-0 opacity-0 group-hover:opacity-100 group-has-[:focus-visible]:opacity-100">
                     <MiniButton
-                      label="작업 폴더로 지정 (세션은 새로 시작)"
+                      label={t("pmenu.makeRoot")}
                       disabled={busy}
                       onClick={() => {
                         setProjectRoot(active.id, d);
@@ -234,7 +236,7 @@ export function ProjectMenu() {
                   </span>
                 )}
                 <MiniButton
-                  label={i === 0 ? "이 폴더 빼기 (다음 폴더가 작업 폴더가 되고 세션은 새로 시작)" : "이 폴더 빼기"}
+                  label={i === 0 ? t("pmenu.removeRoot") : t("pmenu.removeDir")}
                   disabled={active.dirs.length < 2 || (i === 0 && busy)}
                   onClick={() => {
                     removeProjectDir(active.id, d);
@@ -251,12 +253,13 @@ export function ProjectMenu() {
           {confirming ? (
             <div
               role="group"
-              aria-label={`${active.name} 프로젝트를 목록에서 제거`}
+              aria-label={t("pmenu.removeAria", { name: active.name })}
               aria-describedby={`${ids}-remove`}
               className="flex items-center gap-1.5 py-0.5 pr-0.5 pl-2.5"
             >
               <p id={`${ids}-remove`} className="min-w-0 flex-1 text-xs leading-[18px] break-keep text-fg-2">
-                목록에서만 빠지고 폴더는 남습니다.{chatCount > 0 && ` 저장된 대화 ${chatCount}개도 함께 지워집니다.`}
+                {t("pmenu.removeNote")}
+                {chatCount > 0 && tn("common.chatsDeleted", chatCount)}
               </p>
               <Button
                 size="sm"
@@ -267,7 +270,7 @@ export function ProjectMenu() {
                   removeProject(active.id);
                 }}
               >
-                제거
+                {t("pmenu.remove")}
               </Button>
               <Button
                 size="sm"
@@ -277,37 +280,33 @@ export function ProjectMenu() {
                   keepFocus("[data-remove-start]");
                 }}
               >
-                취소
+                {t("common.cancel")}
               </Button>
             </div>
           ) : (
             <div className="flex gap-1 p-0.5">
               <button type="button" onClick={() => void pick("add")} className={footButton}>
                 <FolderInput />
-                폴더 추가
+                {t("pmenu.addFolder")}
               </button>
               <button
                 type="button"
                 disabled={removeBlocked}
-                title={
-                  projects.length < 2
-                    ? "프로젝트가 하나뿐이라 제거할 수 없습니다"
-                    : busy
-                      ? "응답 중인 프로젝트는 제거할 수 없습니다"
-                      : "프로젝트 목록에서 제거 (폴더는 지우지 않음)"
-                }
+                title={projects.length < 2 ? t("pmenu.onlyOne") : busy ? t("pmenu.busy") : t("pmenu.removeTitle")}
                 data-remove-start
                 onClick={() => setConfirming(true)}
                 className={footButton}
               >
                 <Trash2 />
-                목록에서 제거
+                {t("common.removeFromList")}
               </button>
             </div>
           )}
           <p className="px-2.5 pt-1.5 pb-2 text-xs leading-5 text-fg-3">
-            폴더를 창에 끌어다 놓아도 됩니다. 추가 폴더는 Claude·Codex 에는 <Flag>--add-dir</Flag>, Gemini·Qwen 에는{" "}
-            <Flag>--include-directories</Flag> 로 전달되고, 나머지 에이전트에는 질문 앞에 폴더 목록으로 알려 줍니다.
+            {rich("pmenu.footnote", {
+              addDir: <Flag>--add-dir</Flag>,
+              includeDirs: <Flag>--include-directories</Flag>,
+            })}
           </p>
         </div>
       )}
@@ -315,7 +314,9 @@ export function ProjectMenu() {
   );
 }
 
-const Flag = ({ children }: { children: ReactNode }) => <code className="font-mono text-fg-2">{children}</code>;
+const Flag = ({ children }: { children: ReactNode }) => (
+  <code className="font-mono whitespace-nowrap text-fg-2">{children}</code>
+);
 
 function MiniButton({
   label,

@@ -2,26 +2,29 @@
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import clsx from "clsx";
-import { ArrowUp, CircleX, Eraser, Maximize2, Minimize2, Square } from "lucide-react";
+import { ArrowUp, CircleX, Eraser, Maximize2, Minimize2, Square, Star } from "lucide-react";
 import type { AgentDef } from "@/lib/agents";
-import type { Race } from "@/lib/race";
-import { convOf, isBusy, useApp } from "@/lib/store";
+import { useT, type MessageKey } from "@/lib/i18n";
+import { isFinished, roundTurn, type Race } from "@/lib/race";
+import { convOf, isBusy, useApp, type Turn } from "@/lib/store";
 import { fmtSec, useNow } from "@/lib/useNow";
 import { PromptBox } from "./PromptBox";
 import { TurnView } from "./TurnView";
 import { AgentTip, IconButton, agentVars, floatClass } from "./ui";
 
 function StatusLabel({ status, elapsed }: { status?: string; elapsed: number }) {
-  if (status === "running") return <span className="text-xs text-fg tabular-nums">응답 중 {fmtSec(elapsed)}</span>;
+  const t = useT();
+  if (status === "running")
+    return <span className="text-xs text-fg tabular-nums">{t("panel.answering", { time: fmtSec(elapsed) })}</span>;
   if (status === "done") return <span className="text-xs text-fg-3 tabular-nums">{fmtSec(elapsed)}</span>;
   if (status === "error")
     return (
       <span className="flex items-center gap-1 text-xs font-medium text-danger">
         <CircleX className="size-3.5" />
-        오류
+        {t("status.error")}
       </span>
     );
-  if (status === "cancelled") return <span className="text-xs text-fg-3">중지됨</span>;
+  if (status === "cancelled") return <span className="text-xs text-fg-3">{t("panel.stopped")}</span>;
   return null;
 }
 
@@ -39,15 +42,16 @@ function InfoPopover({
   children: ReactNode;
   anchor?: "self" | "pane";
 }) {
+  const t = useT();
   const status = useApp((s) => s.statuses[def.id]);
   const conv = useApp((s) => s.conversations[def.id]);
   const model = useApp((s) => s.settings.agents[def.id]?.model);
   const lastModel = conv?.turns.findLast((t) => t.model)?.model;
-  const rows: [string, string | null | undefined][] = [
-    ["버전", status?.version],
-    ["경로", status?.path],
-    ["모델", model || lastModel || "CLI 기본값"],
-    ["세션", conv?.sessionId ?? (def.resume ? "없음 (첫 질문에 생성)" : "이어가기 미지원 (대화 기록을 함께 보냄)")],
+  const rows: [MessageKey, string | null | undefined][] = [
+    ["info.version", status?.version],
+    ["info.path", status?.path],
+    ["info.model", model || lastModel || t("info.cliDefault")],
+    ["info.session", conv?.sessionId ?? (def.resume ? t("info.noSession") : t("info.noResume"))],
   ];
   return (
     <div className={clsx("group/info min-w-0", anchor === "self" && "relative")}>
@@ -61,11 +65,11 @@ function InfoPopover({
         )}
       >
         <p className="mb-2 text-xs text-fg-3">{def.vendor}</p>
-        <dl className="grid grid-cols-[40px_1fr] gap-x-2.5 gap-y-1 text-xs leading-[18px]">
+        <dl className="grid grid-cols-[minmax(40px,max-content)_1fr] gap-x-2.5 gap-y-1 text-xs leading-[18px]">
           {rows.map(([k, v]) => (
             <div key={k} className="contents">
-              <dt className="text-fg-3">{k}</dt>
-              <dd className="font-mono text-[12px] break-all text-fg-2">{v || "없음"}</dd>
+              <dt className="text-fg-3">{t(k)}</dt>
+              <dd className="font-mono text-[12px] break-all text-fg-2">{v || t("info.none")}</dd>
             </div>
           ))}
         </dl>
@@ -89,9 +93,11 @@ export function AgentPanel({
   single?: boolean;
   tabs?: AgentDef[];
 }) {
+  const t = useT();
   const conv = useApp((s) => convOf(s.conversations, def.id));
+  const rounds = useApp((s) => s.rounds);
   const focused = useApp((s) => s.focused === def.id);
-  const { ask, cancel, resetConversation, setFocused, retry } = useApp.getState();
+  const { ask, cancel, resetConversation, setFocused, retry, setBest } = useApp.getState();
   // 배치를 바꿔 칸이 다시 그려져도 쓰던 글이 남도록 스토어에 둔다.
   const draft = useApp((s) => s.panelDrafts[def.id] ?? "");
   const setDraft = (v: string) => useApp.getState().setPanelDraft(def.id, v);
@@ -109,11 +115,22 @@ export function AgentPanel({
     if (el && pinned.current) el.scrollTop = el.scrollHeight;
   }, [last?.text, last?.activities.length, last?.status, conv.turns.length]);
 
+  // '좋은 답'은 여러 에이전트에게 물은 질문의 끝난 답변에만 표시한다 (다시 시도했으면 마지막 시도가 그 답).
+  const bestOf = (t: Turn): "on" | "off" | undefined => {
+    if (!t.roundId || !isFinished(t)) return undefined;
+    const round = rounds.find((r) => r.id === t.roundId);
+    if (!round || round.agentIds.length < 2 || roundTurn(conv, t.roundId) !== t) return undefined;
+    return round.best === def.id ? "on" : "off";
+  };
+  // 지금 질문에서 이 칸이 좋은 답으로 표시됐는지 — 머리줄에 보인다.
+  const bestNow = !!race && race.round.best === def.id && !!race.entries[def.id];
+
   const send = () => {
     const p = draft.trim();
     if (!p || busy) return;
+    // 보내지 못했으면(길이 초과·불러오는 중·업데이트 중 — 이유는 알림으로) 쓰던 글을 그대로 둔다.
+    if (ask(def.id, p) === false) return;
     pinned.current = true;
-    void ask(def.id, p);
     setDraft("");
   };
 
@@ -131,7 +148,7 @@ export function AgentPanel({
         )}
       >
         {tabs ? (
-          <div role="tablist" aria-label="크게 볼 에이전트" className="-ml-2 flex min-w-0 items-center gap-0.5">
+          <div role="tablist" aria-label={t("panel.focusTabs")} className="-ml-2 flex min-w-0 items-center gap-0.5">
             {tabs.map((a) => {
               const active = a.id === def.id;
               const tab = (
@@ -169,29 +186,45 @@ export function AgentPanel({
             </InfoPopover>
           </>
         )}
+        {bestNow && race && (
+          // 표시는 무채색 조각 — 색은 에이전트의 것이고, 칸 가장자리에는 아무것도 긋지 않는다.
+          <button
+            type="button"
+            aria-pressed
+            title={t("panel.bestTitle")}
+            onClick={() => setBest(race.round.id, def.id)}
+            className="inline-flex h-5 shrink-0 items-center gap-1 rounded bg-raised-2 px-1.5 text-xs leading-none font-medium whitespace-nowrap text-fg hover:bg-line-2"
+          >
+            <Star aria-hidden className="size-3 fill-current" />
+            {t("common.best")}
+          </button>
+        )}
         <span className="ml-auto" />
         <StatusLabel status={last?.status} elapsed={last ? (last.endedAt ?? now) - last.startedAt : 0} />
         {busy && (
           <button
             type="button"
             onClick={() => cancel(def.id)}
-            aria-label={`${def.name} 중지`}
+            aria-label={t("panel.stopAgent", { name: def.name })}
             className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-xs font-medium text-fg hover:bg-raised"
           >
             <Square className="size-2.5 fill-current" />
-            중지
+            {t("panel.stop")}
           </button>
         )}
         <span className="flex shrink-0 items-center">
           {/* "새 대화"는 사이드바의 것(대화 전체를 새로 연다) — 이 칸만 비우는 동작은 이름과 아이콘을 달리한다. */}
           <IconButton
-            label={`이 칸 비우기 (${def.name}만 처음부터, 다른 칸은 그대로)`}
+            label={t("panel.clear", { name: def.name })}
             disabled={busy || !conv.turns.length}
             onClick={() => resetConversation(def.id)}
           >
             <Eraser />
           </IconButton>
-          <IconButton label={focused ? "나란히 보기" : "크게 보기"} onClick={() => setFocused(focused ? null : def.id)}>
+          <IconButton
+            label={focused ? t("panel.sideBySide") : t("panel.focus")}
+            onClick={() => setFocused(focused ? null : def.id)}
+          >
             {focused ? <Minimize2 /> : <Maximize2 />}
           </IconButton>
         </span>
@@ -199,6 +232,7 @@ export function AgentPanel({
 
       <div
         ref={scroller}
+        data-scroller
         onScroll={(e) => {
           const el = e.currentTarget;
           pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
@@ -209,21 +243,22 @@ export function AgentPanel({
         <div className={clsx(single && "mx-auto max-w-[76ch]")}>
           {conv.turns.length === 0 ? (
             <div className="space-y-1.5 pt-1">
-              <p className="text-[14px] text-fg-2">{def.name}에게는 아직 묻지 않았습니다.</p>
+              <p className="text-[14px] text-fg-2">{t("panel.notAsked", { name: def.name })}</p>
               <p className="max-w-[40ch] text-[13px] leading-5 text-fg-3">
-                아래 전송창은 선택한 모두에게, 이 칸의 입력줄은 {def.name}에게만 보냅니다.
+                {t("panel.notAskedHint", { name: def.name })}
               </p>
             </div>
           ) : (
-            conv.turns.map((t, i) => (
+            conv.turns.map((turn, i) => (
               <TurnView
-                key={t.id}
-                turn={t}
+                key={turn.id}
+                turn={turn}
                 def={def}
                 now={now}
                 first={i === 0}
                 // 지금 질문은 위 질문 띠에 크게 나와 있다 — 첫 턴이면 칸 안에서 되풀이하지 않는다.
-                hidePrompt={i === 0 && !!race && t.roundId === race.round.id}
+                hidePrompt={i === 0 && !!race && turn.roundId === race.round.id}
+                best={bestOf(turn)}
                 onRetry={i === conv.turns.length - 1 && !busy ? () => retry(def.id) : undefined}
               />
             ))
@@ -238,31 +273,31 @@ export function AgentPanel({
           single ? "pr-5" : "pr-2",
         )}
       >
-       <div className={clsx("flex items-end gap-1.5", single && "mx-auto max-w-[76ch]")}>
-        <PromptBox
-          value={draft}
-          onChange={setDraft}
-          onSubmit={send}
-          disabled={busy}
-          maxHeight={140}
-          ariaLabel={`${def.name}에게만 이어서 질문`}
-          placeholder={busy ? `${def.name} 응답 중` : `${def.name}에게만 이어서 질문`}
-          className="py-0.5 text-[13.5px] caret-(--agent)"
-        />
-        <button
-          type="button"
-          aria-label={`${def.name}에게 전송`}
-          title="전송 (Enter)"
-          disabled={!draft.trim() || busy}
-          onClick={send}
-          className={clsx(
-            "inline-flex size-7 shrink-0 items-center justify-center rounded-md transition-opacity duration-[120ms]",
-            draft.trim() && !busy ? "bg-fg text-chassis hover:bg-white" : "pointer-events-none opacity-0",
-          )}
-        >
-          <ArrowUp className="size-4" />
-        </button>
-       </div>
+        <div className={clsx("flex items-end gap-1.5", single && "mx-auto max-w-[76ch]")}>
+          <PromptBox
+            value={draft}
+            onChange={setDraft}
+            onSubmit={send}
+            disabled={busy}
+            maxHeight={140}
+            ariaLabel={t("panel.followUp", { name: def.name })}
+            placeholder={busy ? t("panel.busy", { name: def.name }) : t("panel.followUp", { name: def.name })}
+            className="py-0.5 text-[13.5px] caret-(--agent)"
+          />
+          <button
+            type="button"
+            aria-label={t("panel.sendTo", { name: def.name })}
+            title={t("common.sendEnter")}
+            disabled={!draft.trim() || busy}
+            onClick={send}
+            className={clsx(
+              "inline-flex size-7 shrink-0 items-center justify-center rounded-md transition-opacity duration-[120ms]",
+              draft.trim() && !busy ? "bg-fg text-chassis hover:bg-white" : "pointer-events-none opacity-0",
+            )}
+          >
+            <ArrowUp className="size-4" />
+          </button>
+        </div>
       </div>
     </section>
   );

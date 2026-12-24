@@ -2205,6 +2205,7 @@ version = "0.0.4"
 dependencies = [
  "junction",
  "keyring",
+ "libc",
  "serde",
  "serde_json",
  "tauri",

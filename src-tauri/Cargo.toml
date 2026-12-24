@@ -39,6 +39,11 @@ keyring = { version = "3.6", features = ["windows-native"] }
 # (Windows 의 symlink 는 개발자 모드가 있어야 만들 수 있다).
 junction = "2.1"
 
+# 중지·시간 초과 때 프로세스 그룹에 kill(2) 을 직접 보낸다 — 외부 `kill -TERM -<pid>` 은 procps 판에 따라
+# "-<pid>" 를 옵션으로 읽어 엉뚱한 그룹(1 로 시작하면 모든 프로세스)에 보낸다.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3.6", features = ["apple-native"] }
 

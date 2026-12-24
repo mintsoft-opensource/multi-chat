@@ -841,13 +841,26 @@ fn kill_tree_blocking(pid: u32) {
             .stderr(Stdio::null())
             .status();
     }
+    // 외부 `kill -TERM -<pid>` 은 쓰지 않는다 — procps-ng 3.3(Ubuntu 22.04 등)은 "-4366" 을 숫자 옵션으로 읽어
+    // kill(-4, …)(그룹 4)을, 1 로 시작하면 kill(-1, …)(보낼 수 있는 모든 프로세스)을 부른다. 시스템 호출로 그룹에 직접 보낸다.
     #[cfg(unix)]
     {
-        let _ = std::process::Command::new("kill")
-            .args(["-TERM", &format!("-{pid}")])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        if let Some(group) = group_target(pid) {
+            // SAFETY: kill(2) 은 포인터를 받지 않아 메모리 안전과 무관하다. group 은 group_target 이 고른 -pgid(그룹 2
+            // 이상)뿐이라 0(이 앱의 그룹)·-1(모든 프로세스)·양수(그룹이 아닌 한 프로세스)로는 보내지 않는다. 실패(그룹이
+            // 이미 끝남 등)는 무시한다.
+            let _ = unsafe { libc::kill(group, libc::SIGTERM) };
+        }
+    }
+}
+
+/// `pid` 로 띄운 프로세스 그룹에 보낼 kill(2) 대상(-pgid). `base_command` 가 `process_group(0)` 으로 띄워 그룹 id 가
+/// pid 와 같다. 0(-0 은 이 앱 자신의 그룹)·1(-1 은 보낼 수 있는 모든 프로세스)·양의 i32 에 맞지 않는 값은 None 이다.
+#[cfg(any(unix, test))]
+fn group_target(pid: u32) -> Option<i32> {
+    match i32::try_from(pid) {
+        Ok(pid) if pid > 1 => Some(-pid),
+        _ => None,
     }
 }
 
@@ -1064,6 +1077,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// 그룹 종료의 kill(2) 대상: 0(-0 은 이 앱의 그룹)·1(-1 은 모든 프로세스)·i32 에 맞지 않는 값은 보내지 않고, 그 밖은
+    /// -pgid. 외부 `kill -TERM -4366` 이 procps 3.3 에서 kill(-4) 가 되던 것과 달리 그 그룹 그대로다.
+    #[test]
+    fn group_signals_never_reach_beyond_the_group() {
+        assert_eq!(group_target(0), None);
+        assert_eq!(group_target(1), None);
+        assert_eq!(group_target(u32::MAX), None);
+        assert_eq!(group_target(0x8000_0000), None); // i32 에 맞지 않는다
+        assert_eq!(group_target(2), Some(-2));
+        assert_eq!(group_target(4366), Some(-4366));
+        assert_eq!(group_target(0x7fff_ffff), Some(-i32::MAX));
+    }
+
+    /// Unix: `base_command` 로 띄운(자기 그룹의) 셸과 그 아래 sleep 을 `kill_tree_blocking` 이 몇 초 안에 끝낸다.
+    /// 실제로 띄운 프로세스의 pid 로만 부른다 (0·1 같은 값으로는 절대 부르지 않는다).
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancel_ends_the_process_group() {
+        let mut cmd = base_command(Path::new("/bin/sh"), None, None);
+        cmd.args(["-c", "sleep 30"]);
+        let mut child = cmd.spawn().expect("/bin/sh 를 띄운다");
+        let pid = child.id().expect("돌고 있는 프로세스의 pid");
+        assert!(pid > 1, "{pid}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::task::spawn_blocking(move || kill_tree_blocking(pid))
+            .await
+            .unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("그룹 종료 신호를 받고 5초 안에 끝난다")
+            .unwrap();
+        // 스스로 0 이 아닌 코드로 끝난 것(sleep 을 못 찾음 등)이 아니라 보낸 SIGTERM 으로 끝났는지 본다.
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}");
+    }
+
     /// 로그인 확인: 종료 코드와 표준 출력을 그대로 돌려준다 (해석은 프런트). git 은 이 저장소의 다른 테스트에도
     /// 필요해 늘 있다.
     #[tokio::test(flavor = "multi_thread")]
@@ -1167,6 +1216,8 @@ mod tests {
                 .load(Ordering::SeqCst),
             "띄우자마자 끝낸다"
         );
+        // t1 의 pid 7 은 꾸며 낸 값이다 — 아래 cancel_others 가 실제 프로세스(그룹)에 신호를 보내지 않게 먼저 푼다.
+        runs.remove("t1");
         runs.cancel_others("page-b");
         assert!(
             runs.inner.lock().unwrap()["t2"]

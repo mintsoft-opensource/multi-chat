@@ -208,6 +208,7 @@ describe("작업 폴더 분리·첨부·서로 검토 기록", () => {
     head: "h1",
     files: [{ path: "src/a.ts", status: "M" as const, added: 3, removed: 1 }],
     appliedAt: 99,
+    applied: ["src/a.ts"],
   };
 
   it("턴의 worktree 기록·첨부·기록 안 붙임, 세션의 분리 여부, 라운드의 종류·원본·원래 질문·첨부를 저장하고 그대로 읽는다", () => {
@@ -265,6 +266,91 @@ describe("작업 폴더 분리·첨부·서로 검토 기록", () => {
     expect("attachments" in t).toBe(false);
     expect(back.conversations.claude.isolated).toBeUndefined();
     expect("attachments" in back.rounds[0]).toBe(false);
+  });
+
+  it("고른 파일만 적용한 기록(applied)과 이름 바뀐 파일의 옛 경로를 그대로 읽는다", () => {
+    const files = [
+      { path: "src/a.ts", status: "M" as const, added: 1, removed: 0 },
+      { path: "src/new.ts", oldPath: "src/old.ts", status: "R" as const, added: 0, removed: 0 },
+    ];
+    const ws = { ...workspace, files, applied: ["src/new.ts"] };
+    const body = serializeChat(
+      { conversations: { claude: { sessionId: null, turns: [turn("t1", { workspace: ws })] } }, rounds: [], roundSeq: 0 },
+      "D:\\api",
+    );
+    expect(parseChat(body, opts()).conversations.claude.turns[0].workspace).toEqual(ws);
+  });
+
+  it("예전 기록: 적용 시각만 있고 applied 가 없으면 바뀐 파일을 전부 적용한 것으로 읽는다", () => {
+    const { applied: _none, ...old } = workspace;
+    const files = [...old.files, { path: "b.ts", status: "A" as const, added: 2, removed: 0 }];
+    const body = JSON.stringify({
+      format: 1,
+      cwd: "D:\\api",
+      conversations: {
+        claude: {
+          sessionId: null,
+          turns: [
+            { ...turn("t1"), workspace: { ...old, files } },
+            // 적용하지 않은 턴은 applied 를 만들지 않는다
+            { ...turn("t2"), workspace: { ...old, appliedAt: undefined } },
+            // 모양이 틀린 applied 는 버리고 적용 시각으로 판단한다
+            { ...turn("t3"), workspace: { ...old, applied: "x" } },
+            { ...turn("t4"), workspace: { ...old, appliedAt: undefined, applied: [1] } },
+          ],
+        },
+      },
+    });
+    const turns = parseChat(body, opts()).conversations.claude.turns;
+    expect(turns[0].workspace?.applied).toEqual(["src/a.ts", "b.ts"]);
+    expect(turns[1].workspace).not.toHaveProperty("applied");
+    expect(turns[2].workspace?.applied).toEqual(["src/a.ts"]);
+    expect(turns[3].workspace).not.toHaveProperty("applied");
+  });
+
+  it("테스트 결과는 그대로 읽고, 실행 중에 앱이 닫혔으면 '중지됨'으로 닫는다", () => {
+    const passed = { command: "npm test", status: "passed" as const, exitCode: 0, output: ["ok"], startedAt: 5, endedAt: 9, head: "h1" };
+    const running = { command: "npm test", status: "running" as const, output: ["…"], startedAt: 5 };
+    const body = serializeChat(
+      {
+        conversations: {
+          claude: { sessionId: null, turns: [turn("t1", { test: passed }), turn("t2", { test: running })] },
+        },
+        rounds: [],
+        roundSeq: 0,
+      },
+      "D:\\api",
+    );
+    const savedAt = JSON.parse(body).savedAt as number;
+    const [a, b] = parseChat(body, opts()).conversations.claude.turns;
+    expect(a.test).toEqual(passed);
+    expect(b.test).toEqual({ command: "npm test", status: "cancelled", output: ["…"], startedAt: 5, endedAt: savedAt });
+  });
+
+  it("모양이 틀린 테스트 기록은 버리고, 출력은 끝 200줄만 남긴다", () => {
+    const lines = Array.from({ length: 250 }, (_, i) => `line ${i}`);
+    const body = JSON.stringify({
+      format: 1,
+      cwd: "D:\\api",
+      conversations: {
+        claude: {
+          sessionId: null,
+          turns: [
+            { ...turn("t1"), test: { command: "npm test", status: "failed", exitCode: 1, output: lines, startedAt: 1 } },
+            { ...turn("t2"), test: { command: "npm test", status: "weird", output: [], startedAt: 1 } },
+            { ...turn("t3"), test: { command: 3, status: "passed", output: [], startedAt: 1 } },
+            { ...turn("t4"), test: "passed" },
+            { ...turn("t5"), test: { command: "x", status: "passed", output: [1, "a"], startedAt: 1, exitCode: "0", head: 7 } },
+          ],
+        },
+      },
+    });
+    const turns = parseChat(body, opts()).conversations.claude.turns;
+    expect(turns[0].test?.output).toEqual(lines.slice(-200));
+    expect(turns[0].test).toMatchObject({ status: "failed", exitCode: 1 });
+    for (const t of turns.slice(1, 4)) expect("test" in t).toBe(false);
+    // 깨진 출력은 비우고, 틀린 종료 코드·head 는 뺀다
+    expect(turns[4].test).toEqual({ command: "x", status: "passed", output: [], startedAt: 1 });
   });
 
   it("다시 보내기 재료(fresh)는 모양이 맞을 때만 읽고, 깨졌거나 예전 형식(freshPrompt)이면 버린다", () => {

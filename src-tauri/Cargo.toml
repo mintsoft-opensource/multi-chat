@@ -1,6 +1,6 @@
 [package]
 name = "multi-chat"
-version = "0.0.3"
+version = "0.0.4"
 description = "Ask several AI coding CLIs at once"
 authors = ["MintSoft"]
 license = "Apache-2.0"
@@ -35,6 +35,9 @@ tokio = { version = "1", features = ["process", "io-util", "time", "macros", "rt
 # API 키는 OS 자격 증명 저장소에 보관한다 (Windows 자격 증명 관리자 / macOS 키체인 / Secret Service).
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3.6", features = ["windows-native"] }
+# 에이전트 작업 폴더에서 원래 폴더의 node_modules 등을 가리키는 디렉터리 연결 — 관리자 권한이 필요 없다
+# (Windows 의 symlink 는 개발자 모드가 있어야 만들 수 있다).
+junction = "2.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3.6", features = ["apple-native"] }

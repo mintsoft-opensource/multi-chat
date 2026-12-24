@@ -284,6 +284,24 @@ describe("마크다운 내보내기", () => {
     expect(md).toContain("codex 의 답\n\n_바뀐 파일 1개: `src/f0.ts`_");
   });
 
+  it("고른 파일만 적용한 턴은 몇 개를 적용했는지 적는다 — 전부 적용했으면 그냥 적용함", () => {
+    const files = ["a.ts", "b.ts", "c.ts"].map((path) => ({ path, status: "M" as const, added: 1, removed: 0 }));
+    const ws = { source: "D:\\api", root: "D:\\wt", base: "b", head: "h", files, appliedAt: 5 };
+    const md = chatToMarkdown(
+      input({
+        session: {
+          rounds: [round("r1")],
+          conversations: {
+            claude: { sessionId: null, turns: [turn("t1", "claude", { roundId: "r1", workspace: { ...ws, applied: ["b.ts"] } })] },
+            codex: { sessionId: null, turns: [turn("t2", "codex", { roundId: "r1", workspace: { ...ws, applied: ["a.ts", "b.ts", "c.ts"] } })] },
+          },
+        },
+      }),
+    );
+    expect(md).toContain("_바뀐 파일 3개: `a.ts`, `b.ts`, `c.ts` · 원래 폴더에 3개 중 1개 적용함_");
+    expect(md).toContain("codex 의 답\n\n_바뀐 파일 3개: `a.ts`, `b.ts`, `c.ts` · 원래 폴더에 적용함_");
+  });
+
   it("서로 검토 라운드는 표시말과 함께 검토 요청이라고 적는다 (라운드 기록이 밀려나도 턴의 표시말로)", () => {
     const md = chatToMarkdown(
       input({

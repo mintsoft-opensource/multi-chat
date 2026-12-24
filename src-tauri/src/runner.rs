@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, State};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 #[cfg(windows)]
@@ -65,6 +65,20 @@ impl Runs {
         });
         handle.pid = pid;
         handle.cancelled.clone()
+    }
+
+    /// 프로세스를 띄우기 전에(기다릴 일이 있는 실행) 자리를 잡아 둔다 — 그 사이 눌린 중지(`cancel_run`)·새로고침
+    /// (`cancel_stale_runs`)도 그 실행으로 알아보고, 띄우자마자 끝낸다 (`attach`). 못 띄우면 `remove` 로 푼다.
+    fn claim(&self, id: &str, owner: Option<String>) {
+        self.inner.lock().unwrap().insert(
+            id.to_string(),
+            RunHandle {
+                pid: None,
+                cancelled: Arc::default(),
+                owner,
+                install: None,
+            },
+        );
     }
 
     /// 같은 설치 명령이 이미 돌고 있으면 거절하고, 아니면 자리를 잡아 둔다.
@@ -252,13 +266,70 @@ fn base_command(exe: &Path, path_hint: Option<&Path>, home: Option<&Path>) -> Co
     cmd
 }
 
-async fn probe_version(exe: &Path, args: &[String], home: Option<&Path>) -> Result<String, String> {
+/// 버전·로그인 확인처럼 짧게 끝나는 명령의 시간 제한.
+const QUICK_LIMIT: Duration = Duration::from_secs(20);
+
+/// 버전·로그인 확인처럼 짧게 끝나는 명령을 돌려 출력을 모은다. `QUICK_LIMIT` 이 지나면 `timed_out` 오류.
+async fn quick_output(
+    exe: &Path,
+    args: &[String],
+    home: Option<&Path>,
+    timed_out: &str,
+) -> Result<std::process::Output, String> {
     let mut cmd = base_command(exe, Some(exe), home);
     cmd.args(args);
-    let out = tokio::time::timeout(Duration::from_secs(20), cmd.output())
-        .await
-        .map_err(|_| tr("버전 확인 시간 초과", "Version check timed out").to_string())?
-        .map_err(|e| trf!("실행 실패: {e}", "Failed to run: {e}"))?;
+    output_within(cmd, QUICK_LIMIT, timed_out).await
+}
+
+/// `cmd` 를 돌려 출력을 모은다. `limit` 이 지나면 프로세스 트리를 끝내고 `timed_out` 오류 — kill_on_drop 은 직속
+/// 프로세스(`.cmd` 면 cmd.exe)만 끝내 그 아래 node 가 남으므로, 자식을 놓기 전에 트리째 끝낸다.
+async fn output_within(
+    mut cmd: Command,
+    limit: Duration,
+    timed_out: &str,
+) -> Result<std::process::Output, String> {
+    let failed = |e: std::io::Error| trf!("실행 실패: {e}", "Failed to run: {e}");
+    let mut child = cmd.spawn().map_err(failed)?;
+    let pid = child.id();
+    let (mut out, mut err) = (child.stdout.take(), child.stderr.take());
+    let collect = async {
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let (status, _, _) = tokio::join!(
+            child.wait(),
+            read_all(out.as_mut(), &mut stdout),
+            read_all(err.as_mut(), &mut stderr),
+        );
+        status.map(|status| std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
+    };
+    match tokio::time::timeout(limit, collect).await {
+        Ok(result) => result.map_err(failed),
+        Err(_) => {
+            if let Some(pid) = pid {
+                let _ = tokio::task::spawn_blocking(move || kill_tree_blocking(pid)).await;
+            }
+            Err(timed_out.to_string())
+        }
+    }
+}
+
+async fn read_all<R: AsyncRead + Unpin>(stream: Option<&mut R>, buf: &mut Vec<u8>) {
+    if let Some(stream) = stream {
+        let _ = stream.read_to_end(buf).await;
+    }
+}
+
+async fn probe_version(exe: &Path, args: &[String], home: Option<&Path>) -> Result<String, String> {
+    let out = quick_output(
+        exe,
+        args,
+        home,
+        tr("버전 확인 시간 초과", "Version check timed out"),
+    )
+    .await?;
     let first = |b: &[u8]| {
         String::from_utf8_lossy(b)
             .lines()
@@ -317,6 +388,54 @@ pub async fn detect_agents(app: AppHandle, probes: Vec<Probe>) -> Vec<AgentStatu
         }
     }
     out
+}
+
+/// 로그인 상태 확인 명령 (예: `claude auth status`, `codex login status`). 인자는 프런트의 에이전트 정의가 정한다.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthProbe {
+    pub program: String,
+    pub exe_path: Option<String>,
+    pub args: Vec<String>,
+}
+
+/// 확인 명령의 종료 코드(신호로 끝났으면 None)와 표준 출력 — 해석은 프런트가 한다.
+#[derive(Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthProbeResult {
+    pub code: Option<i32>,
+    pub stdout: String,
+}
+
+async fn auth_status(
+    exe: &Path,
+    args: &[String],
+    home: Option<&Path>,
+) -> Result<AuthProbeResult, String> {
+    let out = quick_output(
+        exe,
+        args,
+        home,
+        tr("로그인 확인 시간 초과", "Login check timed out"),
+    )
+    .await?;
+    Ok(AuthProbeResult {
+        code: out.status.code(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+    })
+}
+
+/// 에이전트 CLI 의 로그인 상태 확인 명령을 돌린다 (20초 제한). 실행 파일은 `detect_agents` 와 같은 방법으로 찾는다.
+/// 못 찾거나 못 돌렸거나 시간이 지나면 오류.
+#[tauri::command]
+pub async fn agent_auth_status(
+    app: AppHandle,
+    probe: AuthProbe,
+) -> Result<AuthProbeResult, String> {
+    let home = home_dir(&app);
+    let exe =
+        tools::resolve_executable(&probe.program, probe.exe_path.as_deref(), home.as_deref())?;
+    auth_status(&exe, &probe.args, home.as_deref()).await
 }
 
 #[tauri::command]
@@ -512,6 +631,80 @@ pub async fn run_process(
     )
 }
 
+/// 설치 명령 한 줄을 OS 셸로 돌리는 Command. 작업 폴더는 부르는 쪽이 정한다.
+/// Windows 는 PowerShell — 설치 안내의 `irm … | iex` 를 그대로 받는다. 끝에 붙이는 줄이 마지막 네이티브 명령의
+/// 종료 코드를 그대로 돌려준다 (그대로 두면 PowerShell 5.1 은 실패를 늘 1 로 바꾼다). 같은 줄에 `;` 로 붙이면
+/// 명령 끝의 `# 주석` 에 먹히므로 줄을 바꾼다. 마지막 명령이 성공했으면(`… ; echo after`) 0 — bash 와 같다.
+fn install_shell(command: &str, home: Option<&Path>) -> Command {
+    #[cfg(windows)]
+    {
+        let shell = tools::resolve_executable("powershell", None, home)
+            .unwrap_or_else(|_| PathBuf::from("powershell.exe"));
+        let mut c = base_command(&shell, None, home);
+        // 한국어 Windows 콘솔 코드페이지(CP949)로 출력이 깨지지 않게 UTF-8 로 고정
+        let script = format!(
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $ErrorActionPreference='Stop'; {command}\n$mcOk = $?; if (-not $mcOk -and $LASTEXITCODE) {{ exit $LASTEXITCODE }}"
+        );
+        c.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &script,
+        ]);
+        c
+    }
+    #[cfg(unix)]
+    {
+        login_shell(command, home)
+    }
+}
+
+/// 테스트 명령을 Windows 의 안쪽 cmd.exe 에 넘기는 환경 변수 (`test_shell`).
+#[cfg(windows)]
+const TEST_COMMAND_ENV: &str = "MULTI_CHAT_TEST_COMMAND";
+
+/// 테스트 명령 한 줄을 OS 셸로 돌리는 Command. 작업 폴더는 부르는 쪽이 정한다.
+/// Windows 는 cmd.exe — `npm run build && npm test` 같은 `&&`·`||` 를 받고 (PowerShell 5.1 은 `&&` 가 문법 오류),
+/// 명령의 종료 코드를 그대로 돌려준다. 바깥 cmd 가 `chcp 65001` 로 콘솔 코드페이지를 UTF-8 로 바꾼 뒤 안쪽 cmd 가
+/// 명령을 돈다 — cmd 는 시작할 때의 코드페이지로 자기 출력(echo 등)을 쓰므로, 같은 줄의 chcp 뒤에서는 여전히
+/// 한국어 Windows 의 CP949 로 나온다 (실측). 명령은 환경 변수로 넘겨 바깥 cmd 가 지연 확장(`!…!`, 연산자를 가른 뒤에
+/// 바꾼다)으로 그대로 끼워 넣는다 — 명령 안의 따옴표·`&&` 를 바깥 cmd 가 가르지 않는다. 안쪽 `/s /c "…"` 는 바깥
+/// 따옴표만 떼고 명령을 글자 그대로 돈다. `/d`: AutoRun 레지스트리 명령을 돌리지 않는다.
+/// Python 은 파이프에 콘솔 코드페이지가 아닌 ANSI 코드페이지(CP949)로 쓰므로 `PYTHONUTF8=1`(UTF-8 모드)을 준다 —
+/// 사용자가 이미 정해 두었으면 그대로 둔다. UTF-8 모드는 `open()` 의 기본 인코딩도 UTF-8 로 바꾼다 (macOS·Linux·CI 와 같다).
+fn test_shell(command: &str, home: Option<&Path>) -> Command {
+    #[cfg(windows)]
+    {
+        let cmd_exe = std::env::var_os("ComSpec")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute() && p.is_file())
+            .unwrap_or_else(|| PathBuf::from("cmd.exe"));
+        let mut c = base_command(&cmd_exe, None, home);
+        if std::env::var_os("PYTHONUTF8").is_none() {
+            c.env("PYTHONUTF8", "1");
+        }
+        c.env(TEST_COMMAND_ENV, command).raw_arg(format!(
+            "/d /v:on /s /c \"chcp 65001 >nul & cmd /d /v:off /s /c \"!{TEST_COMMAND_ENV}!\"\""
+        ));
+        c
+    }
+    #[cfg(unix)]
+    {
+        login_shell(command, home)
+    }
+}
+
+/// 로그인 셸(`$SHELL -lc`)로 명령 한 줄을 돌린다 — nvm 등 사용자 PATH 를 반영한다. 종료 코드는 그대로.
+#[cfg(unix)]
+fn login_shell(command: &str, home: Option<&Path>) -> Command {
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+    let mut c = base_command(Path::new(&shell), None, home);
+    c.args(["-lc", command]);
+    c
+}
+
 /// 설치 명령(예: `npm install -g @google/gemini-cli`)을 OS 셸로 실행한다.
 #[tauri::command]
 pub async fn run_install(
@@ -526,33 +719,7 @@ pub async fn run_install(
         return Err(tr("설치 명령이 비어 있습니다", "The install command is empty").into());
     }
 
-    #[cfg(windows)]
-    let mut cmd = {
-        let shell = tools::resolve_executable("powershell", None, home.as_deref())
-            .unwrap_or_else(|_| PathBuf::from("powershell.exe"));
-        let mut c = base_command(&shell, None, home.as_deref());
-        // 한국어 Windows 콘솔 코드페이지(CP949)로 출력이 깨지지 않게 UTF-8 로 고정
-        let script = format!(
-            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $ErrorActionPreference='Stop'; {command}"
-        );
-        c.args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            &script,
-        ]);
-        c
-    };
-    #[cfg(unix)]
-    let mut cmd = {
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-        let mut c = base_command(Path::new(&shell), None, home.as_deref());
-        c.args(["-lc", &command]); // 로그인 셸: nvm 등 사용자 PATH 반영
-        c
-    };
-
+    let mut cmd = install_shell(&command, home.as_deref());
     if let Some(h) = &home {
         cmd.current_dir(h);
     }
@@ -566,6 +733,65 @@ pub async fn run_install(
         command,
         None,
         None,
+        on_event,
+    )
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestRequest {
+    pub run_id: String,
+    /// 원래 폴더 — 테스트는 에이전트 작업 폴더 안의 같은 자리(`WorkspaceInfo.dir`)에서 돈다.
+    pub source: String,
+    /// 에이전트 작업 폴더의 맨 위 (`WorkspaceInfo.root`).
+    pub root: String,
+    pub command: String,
+    /// 실행을 띄운 화면의 토큰 — 새로고침하면 `cancel_stale_runs` 가 이전 화면의 테스트를 멈춘다.
+    #[serde(default)]
+    pub owner: Option<String>,
+}
+
+/// 테스트 명령을 돌릴 (에이전트 작업 폴더의 맨 위, 앞뒤 공백을 뗀 명령). 폴더는 앱이 만든 에이전트 작업 폴더의
+/// 맨 위여야 하고 (사용자 폴더에서 돌지 않게), 명령은 비어 있으면 안 된다.
+fn test_target(worktrees: &Path, root: &str, command: &str) -> Result<(PathBuf, String), String> {
+    let command = command.trim();
+    if command.is_empty() {
+        return Err(tr("테스트 명령이 비어 있습니다", "The test command is empty").into());
+    }
+    let root = crate::workspace::copy_root(worktrees, root)?;
+    Ok((root, command.to_string()))
+}
+
+/// 프로젝트의 테스트 명령(예: `npm test`)을 에이전트 작업 폴더 안의 원래 폴더 자리에서 OS 셸(`test_shell`)로 돌린다.
+/// 출력 줄과 끝(종료 코드 — 0 이면 통과)은 RunEvent 로 흘려보내고, `cancel_run(run_id)` 로 멈춘다. 시간 제한은 없다.
+/// 화면(`owner`)이 바뀌면 `cancel_stale_runs` 가 멈춘다 — 보이지 않는 테스트가 사본을 붙잡지 않게.
+/// 실행 id 는 기다리기(`source_dir` 의 git) 전에 먼저 잡는다 — 그 사이 눌린 중지도 이 실행으로 알아본다.
+#[tauri::command]
+pub async fn workspace_test(
+    app: AppHandle,
+    runs: State<'_, Runs>,
+    request: TestRequest,
+    on_event: Channel<RunEvent>,
+) -> Result<(), String> {
+    runs.claim(&request.run_id, request.owner.clone());
+    let prepared = async {
+        let worktrees = crate::workspace::worktrees_dir(&app)?;
+        let (root, command) = test_target(&worktrees, &request.root, &request.command)?;
+        let dir = crate::workspace::source_dir(&app, request.source, root).await?;
+        Ok::<_, String>((dir, command))
+    }
+    .await;
+    let (dir, command) = prepared.inspect_err(|_| runs.remove(&request.run_id))?;
+    let mut cmd = test_shell(&command, home_dir(&app).as_deref());
+    cmd.current_dir(&dir);
+    spawn_and_stream(
+        &app,
+        &runs,
+        request.run_id,
+        cmd,
+        command,
+        None,
+        request.owner,
         on_event,
     )
 }
@@ -645,6 +871,220 @@ mod tests {
         }
     }
 
+    fn temp(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("multi-chat-runner-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 테스트 명령은 앱의 사본 폴더 안 에이전트 작업 폴더(맨 위, `.git` 파일이 있는 곳)에서만, 명령이 있을 때만 돈다.
+    #[test]
+    fn tests_run_only_in_agent_work_folders_with_a_command() {
+        let tmp = temp("test-target");
+        let worktrees = tmp.join("worktrees");
+        let copy = worktrees.join("chat").join("agent");
+        let outside = tmp.join("outside");
+        for dir in [&copy, &outside] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(".git"), "gitdir: elsewhere\n").unwrap();
+        }
+        let root = copy.to_str().unwrap();
+        assert_eq!(
+            test_target(&worktrees, root, "  npm test \n").unwrap(),
+            (copy.clone(), "npm test".to_string())
+        );
+        let not_ours = tr(
+            "앱이 만든 에이전트 작업 폴더가 아닙니다",
+            "Not an agent work folder made by this app",
+        );
+        let escaped = copy.join("..").join("..").join("..").join("outside");
+        for (bad, why) in [
+            (outside.clone(), "밖"),
+            (escaped, "밖"),
+            (worktrees.clone(), "밖"),
+            (worktrees.join("chat"), "사본 아님"), // 사본이 아닌 대화 폴더 (.git 파일 없음)
+            (worktrees.join("chat").join("missing"), "사본 아님"),
+        ] {
+            let err = test_target(&worktrees, bad.to_str().unwrap(), "npm test").unwrap_err();
+            if why == "밖" {
+                assert_eq!(err, not_ours, "{}", bad.display());
+            } else {
+                assert!(
+                    err.starts_with(crate::workspace::GONE),
+                    "{}: {err}",
+                    bad.display()
+                );
+            }
+        }
+        for empty in ["", "   ", "\n\t"] {
+            assert_eq!(
+                test_target(&worktrees, root, empty).unwrap_err(),
+                tr("테스트 명령이 비어 있습니다", "The test command is empty"),
+                "{empty:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 테스트 요청은 원래 폴더와 화면 토큰을 함께 받는다 (토큰이 없던 화면의 요청도 받는다).
+    #[test]
+    fn test_requests_carry_the_source_and_the_page_owner() {
+        let req: TestRequest = serde_json::from_value(serde_json::json!({
+            "runId": "r1", "source": "D:\\api\\web", "root": "D:\\wt", "command": "npm test", "owner": "page-1"
+        }))
+        .unwrap();
+        assert_eq!(
+            (
+                req.run_id.as_str(),
+                req.source.as_str(),
+                req.root.as_str(),
+                req.owner.as_deref()
+            ),
+            ("r1", "D:\\api\\web", "D:\\wt", Some("page-1"))
+        );
+        let old: TestRequest = serde_json::from_value(serde_json::json!({
+            "runId": "r1", "source": "D:\\api", "root": "D:\\wt", "command": "npm test"
+        }))
+        .unwrap();
+        assert_eq!(old.owner, None);
+    }
+
+    async fn run_in(mut cmd: Command, dir: &Path) -> std::process::Output {
+        cmd.current_dir(dir).output().await.unwrap()
+    }
+
+    /// 테스트 명령의 셸: 준 폴더에서 돌고, 한국어 출력이 깨지지 않고, `&&` 를 받고, 명령의 종료 코드를 그대로
+    /// 돌려준다 (git 은 이 저장소의 다른 테스트에도 필요해 늘 있다 — 없는 폴더의 git 은 128 로 끝난다).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_commands_chain_and_keep_exit_codes() {
+        let tmp = temp("test-shell");
+        let out = run_in(
+            test_shell("echo made> made.txt && git --version && echo 통과", None),
+            &tmp,
+        )
+        .await;
+        assert!(out.status.success(), "{out:?}");
+        assert!(tmp.join("made.txt").is_file(), "작업 폴더에서 돈다");
+        let stdout = String::from_utf8(out.stdout).expect("UTF-8 출력");
+        assert!(
+            stdout.contains("git version") && stdout.contains("통과"),
+            "{stdout}"
+        );
+        let failed = run_in(
+            test_shell("git -C no-such-dir status && echo never", None),
+            &tmp,
+        )
+        .await;
+        assert_eq!(failed.status.code(), Some(128), "{failed:?}");
+        assert!(!String::from_utf8_lossy(&failed.stdout).contains("never"));
+        let quoted = run_in(test_shell(r#"git -c "alias.x=version" x"#, None), &tmp).await;
+        assert!(
+            String::from_utf8_lossy(&quoted.stdout).contains("git version"),
+            "따옴표를 그대로 넘긴다: {quoted:?}"
+        );
+        assert_eq!(
+            run_in(test_shell("exit 3", None), &tmp).await.status.code(),
+            Some(3)
+        );
+        // Windows: Python 도 UTF-8 로 쓰게 UTF-8 모드를 준다 (사용자가 정해 둔 값은 그대로)
+        if cfg!(windows) {
+            let py = run_in(test_shell("echo [%PYTHONUTF8%]", None), &tmp).await;
+            let want = std::env::var("PYTHONUTF8").unwrap_or_else(|_| "1".into());
+            assert_eq!(
+                String::from_utf8_lossy(&py.stdout).trim(),
+                format!("[{want}]")
+            );
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 설치 명령의 셸: 준 폴더에서 돌고, 한국어 출력이 깨지지 않고, 마지막 네이티브 명령의 종료 코드를 그대로
+    /// 돌려준다 (명령 끝에 주석이 있어도). 마지막 명령이 성공했으면 0.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn install_commands_keep_the_last_exit_code() {
+        let tmp = temp("install-shell");
+        let out = run_in(install_shell("echo made > made.txt; echo 통과", None), &tmp).await;
+        assert!(out.status.success(), "{out:?}");
+        assert!(tmp.join("made.txt").is_file(), "작업 폴더에서 돈다");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("통과"), "{stdout}");
+        for (command, code) in [
+            ("git -C no-such-dir status", 128),
+            ("git -C no-such-dir status # 끝 주석", 128),
+            ("git -C no-such-dir status; echo after", 0),
+            ("exit 3", 3),
+        ] {
+            let out = run_in(install_shell(command, None), &tmp).await;
+            assert_eq!(out.status.code(), Some(code), "{command}: {out:?}");
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 짧은 확인 명령이 시간을 넘기면 프로세스 트리째 끝낸다 — 직속 셸 아래의 손자 프로세스도 남지 않는다.
+    /// 손자는 6초를 다 기다린 뒤에만(`&&`) 파일을 쓴다 — 트리를 끝내지 못했으면 기다린 뒤 그 파일이 생긴다. `&` 로 이으면
+    /// taskkill /T 가 프로세스를 하나씩 끝내는 사이 ping 만 먼저 끝났을 때 셸이 다음 명령을 돌려 파일이 생긴다 (전체
+    /// 테스트와 함께 돌 때 실측: 2.3~2.9초에 생김). 시간 초과(1초)와 손자 사이는 taskkill 이 늦게 떠도 되게 넉넉히 둔다.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn timed_out_checks_end_the_whole_process_tree() {
+        let tmp = temp("quick-timeout");
+        let mut cmd = if cfg!(windows) {
+            let mut c = base_command(Path::new("cmd.exe"), None, None);
+            c.args([
+                "/d",
+                "/c",
+                "cmd",
+                "/d",
+                "/c",
+                "ping -n 7 127.0.0.1 >nul && echo late> late.txt",
+            ]);
+            c
+        } else {
+            let mut c = base_command(Path::new("/bin/sh"), None, None);
+            c.args(["-c", "(sleep 6 && echo late > late.txt) & wait"]);
+            c
+        };
+        cmd.current_dir(&tmp);
+        let started = std::time::SystemTime::now();
+        let err = output_within(cmd, Duration::from_secs(1), "timed out")
+            .await
+            .unwrap_err();
+        let handled = started.elapsed().unwrap_or_default();
+        assert_eq!(err, "timed out");
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        let late = std::fs::metadata(tmp.join("late.txt"))
+            .and_then(|m| m.modified())
+            .ok()
+            .map(|t| t.duration_since(started).unwrap_or_default());
+        assert!(
+            late.is_none(),
+            "손자 프로세스가 남았다 (시간 초과 처리까지 {handled:?}, 파일은 {late:?} 뒤)"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 로그인 확인: 종료 코드와 표준 출력을 그대로 돌려준다 (해석은 프런트). git 은 이 저장소의 다른 테스트에도
+    /// 필요해 늘 있다.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn auth_status_reports_the_exit_code_and_stdout() {
+        let exe =
+            tools::resolve_executable("git", None, None).expect("이 테스트에는 git 이 필요하다");
+        let ok = auth_status(&exe, &["--version".into()], None)
+            .await
+            .unwrap();
+        assert_eq!(ok.code, Some(0));
+        assert!(ok.stdout.starts_with("git version"), "{}", ok.stdout);
+        let failed = auth_status(&exe, &["no-such-subcommand-xyz".into()], None)
+            .await
+            .unwrap();
+        assert_ne!(failed.code, Some(0));
+        assert_eq!(
+            serde_json::to_value(&ok).unwrap(),
+            serde_json::json!({ "code": 0, "stdout": ok.stdout })
+        );
+    }
+
     #[test]
     fn stale_runs_are_those_of_other_pages_only() {
         let runs = Runs::default();
@@ -711,6 +1151,31 @@ mod tests {
             runs.attach("i".into(), Some(7), None)
                 .load(Ordering::SeqCst)
         );
+    }
+
+    /// 테스트는 기다리기(git) 전에 실행 id 를 잡는다 — 그 사이 눌린 중지·새로고침을 이 실행으로 알아보고, 띄우면
+    /// 바로 끝낸다. 설치 목록에는 없고, 못 띄우면 자리를 푼다.
+    #[test]
+    fn test_runs_are_known_before_they_spawn() {
+        let runs = Runs::default();
+        runs.claim("t1", Some("page-a".into()));
+        runs.claim("t2", Some("page-a".into()));
+        assert!(runs.installs().is_empty());
+        assert_eq!(runs.mark_cancelled("t1"), Some(None), "중지가 닿는다");
+        assert!(
+            runs.attach("t1".into(), Some(7), None)
+                .load(Ordering::SeqCst),
+            "띄우자마자 끝낸다"
+        );
+        runs.cancel_others("page-b");
+        assert!(
+            runs.inner.lock().unwrap()["t2"]
+                .cancelled
+                .load(Ordering::SeqCst),
+            "새로고침한 화면이 이전 화면의 테스트를 멈춘다"
+        );
+        runs.remove("t2");
+        assert_eq!(runs.mark_cancelled("t2"), None);
     }
 
     #[test]

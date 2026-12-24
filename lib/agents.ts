@@ -71,6 +71,24 @@ export interface AgentDef {
   env?: EnvSpec[];
   /** 추가 폴더를 넘기는 플래그 (반복형). 없으면 프롬프트 머리말로 폴더 목록을 알려 준다. */
   addDirFlag?: string;
+  /**
+   * 로그인 상태 확인 — 앱을 켤 때 `program ...args` 를 짧은 시간 제한으로 실행하고, 종료 코드와 표준 출력으로
+   * 로그인돼 있는지 판단한다 (true·false, 모르면 null — null 이면 아무 표시도 하지 않는다). 없으면 확인하지 않는다.
+   */
+  authCheck?: { args: string[]; loggedIn: (code: number | null, stdout: string) => boolean | null };
+}
+
+/** 출력에서 JSON 객체 하나를 꺼내 loggedIn 값을 읽는다 (앞뒤에 다른 줄이 섞여도). 없거나 모양이 다르면 null. */
+function jsonLoggedIn(stdout: string): boolean | null {
+  const start = stdout.indexOf("{");
+  const end = stdout.lastIndexOf("}");
+  if (start < 0 || end <= start) return null;
+  try {
+    const v = (JSON.parse(stdout.slice(start, end + 1)) as { loggedIn?: unknown }).loggedIn;
+    return typeof v === "boolean" ? v : null;
+  } catch {
+    return null;
+  }
 }
 
 /** 사용자가 설정에서 만드는 에이전트. */
@@ -185,6 +203,8 @@ export const PRESETS: AgentDef[] = [
     homepage: "https://docs.anthropic.com/en/docs/claude-code",
     env: [key("ANTHROPIC_API_KEY", "Anthropic", "env.claudeHint")],
     addDirFlag: "--add-dir",
+    // `claude auth status` → 표준 출력에 JSON {"loggedIn": true, "authMethod": "claude.ai", …}
+    authCheck: { args: ["auth", "status"], loggedIn: (_code, stdout) => jsonLoggedIn(stdout) },
     build: (o) =>
       viaStdin(
         [
@@ -217,6 +237,9 @@ export const PRESETS: AgentDef[] = [
     homepage: "https://github.com/openai/codex",
     env: [keyOf("CODEX_API_KEY", "env.codexLabel", "env.codexHint")],
     addDirFlag: "--add-dir",
+    // `codex login status` 는 "Logged in using ChatGPT"·"Not logged in" 을 stderr 로 내고 0·1 로 끝난다. 이 명령을 모르는
+    // 예전 버전은 사용법 오류(2)로 끝나므로 그때는 모른다.
+    authCheck: { args: ["login", "status"], loggedIn: (code) => (code === 0 ? true : code === 1 ? false : null) },
     // exec 옵션은 반드시 `resume` 서브커맨드보다 앞. 프롬프트는 `-` 로 stdin.
     // 첨부 이미지는 `--image=<경로>` 로 `-` 바로 앞에 (이어 묻기면 `resume <id>` 뒤) 둔다 — `-i` 는 값을 여러 개
     // 받는 옵션이라 띄어 쓰면 뒤따르는 `-` 까지 이미지 경로로 삼켜 버린다. 값은 쉼표로도 나누므로(codex 0.169 확인)
@@ -285,6 +308,17 @@ export const PRESETS: AgentDef[] = [
       plain("OPENAI_MODEL", "env.model", "qwen3-coder-plus"),
     ],
     addDirFlag: "--include-directories",
+    // `qwen auth status` → "=== Authentication Status ===\n✓ Authentication Method: Qwen OAuth …" (로그인됨, 실제 확인).
+    // 로그인하지 않았을 때의 글은 확인하지 못했다 — 분명히 "인증 없음"이라고 할 때만 false, 그 밖은 모른다.
+    authCheck: {
+      args: ["auth", "status"],
+      loggedIn: (_code, stdout) =>
+        /✓\s*Authentication Method/i.test(stdout)
+          ? true
+          : /no authentication|not authenticated|not logged in/i.test(stdout)
+            ? false
+            : null,
+    },
     build: (o) =>
       viaStdin(
         [

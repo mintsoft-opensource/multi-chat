@@ -57,11 +57,39 @@ export interface WorkspaceSync {
 /** worktree 에서 바뀐 파일 하나. added·removed 는 바이너리면 null. */
 export interface FileChange {
   path: string;
+  /** 이름 바꾼 파일(R)의 옛 경로. R 일 때만 온다 — 적용할 파일은 새 경로(path)로 고르고, 백엔드가 옛 경로도 함께 옮긴다. */
+  oldPath?: string;
   /** A 추가 · M 수정 · D 삭제 · R 이름 바꿈 */
   status: "A" | "M" | "D" | "R";
   added: number | null;
   removed: number | null;
 }
+
+/**
+ * workspace_test 요청 — 에이전트 작업 폴더(root) 안의 원래 폴더(source) 자리에서 테스트 명령을 돌린다 (원래 폴더가 저장소의
+ * 하위 폴더면 사본의 같은 하위 폴더). 출력은 RunEvent 로, cancel_run(runId) 로 중지. 화면 토큰(owner)은 bridge 가 붙인다.
+ */
+export interface TestRequest {
+  runId: string;
+  source: string;
+  root: string;
+  command: string;
+}
+
+/**
+ * agent_auth_status 결과 — 로그인 상태 확인 명령의 종료 코드와 표준 출력. `code` 가 null 이면 신호로 끝난 것이다.
+ * 시간 초과(20초)·실행 실패는 백엔드 오류라 래퍼(agentAuthStatus)가 결과 전체를 null 로 돌려준다.
+ */
+export interface AuthProbeResult {
+  code: number | null;
+  stdout: string;
+}
+
+/** 백엔드가 보내는 앱 알림 줄 머리 (runner.rs 와 같음) — 테스트 출력에 앱이 직접 적는 줄에도 붙인다. */
+export const APP_NOTICE = "[multi-chat] ";
+
+/** 백엔드 오류 글의 머리 표식 ([not-git] 등)과 그 앞의 "Error: " 를 뗀다 — 화면에는 설명만 보인다. */
+export const untag = (msg: string) => msg.replace(/^(?:Error:\s*)?\[[a-z-]+\]\s*/i, "");
 
 /**
  * workspace_capture 가 기록에서 빼는 새 파일의 크기 한도(바이트) — 백엔드 workspace.rs 의 UNTRACKED_FILE_LIMIT 과 같은 값.
@@ -76,6 +104,17 @@ export interface WorkspaceCapture {
   /**
    * 너무 커서(WORKSPACE_SKIP_LIMIT 초과) 기록에서 뺀 새 파일의 경로 — 에이전트 작업 폴더에만 남고 원래 폴더에는
    * 적용되지 않는다. 뺀 파일이 없으면 필드 자체가 없다.
+   */
+  skipped?: string[];
+}
+
+/** workspace_link 결과. */
+export interface WorkspaceLinks {
+  /** 이번에 연결했거나 이미 연결돼 있는 경로 (원래 폴더 기준, `/` 로 이은 꼴). */
+  linked: string[];
+  /**
+   * 올바르지 않아(절대 경로·저장소 밖·원래 폴더 자신이나 그 위 등) 건너뛴 항목마다 그 까닭 한 줄 (지금 언어). 나머지는
+   * 그대로 연결한다. 없으면 필드 자체가 없다.
    */
   skipped?: string[];
 }

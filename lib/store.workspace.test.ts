@@ -123,7 +123,8 @@ describe("작업 폴더 분리 — 에이전트마다 자기 worktree 에서 실
     expect(st().broadcast("고쳐 줘")).toBe(true);
     await settle();
     const chatId = st().activeChat!;
-    expect(bridge.workspacePrepare).toHaveBeenCalledWith("D:\\work", chatId, "claude");
+    // 연결할 설치 폴더: 프로젝트에 정하지 않았으면 node_modules
+    expect(bridge.workspacePrepare).toHaveBeenCalledWith("D:\\work", chatId, "claude", ["node_modules"]);
     expect(ctl.runs[0].req.cwd).toBe("D:\\wt\\claude\\sub");
     expect(bridge.workspaceCapture).toHaveBeenCalledWith("D:\\wt\\claude", "base1");
     expect(lastTurn().workspace).toEqual({
@@ -193,6 +194,22 @@ describe("작업 폴더 분리 — 에이전트마다 자기 worktree 에서 실
       head: "head2",
       files: [],
     });
+  });
+
+  it("프로젝트에 정한 연결 폴더(linkDirs)를 준비에 넘긴다 — 빈 목록이면 아무것도 연결하지 않는다", async () => {
+    useApp.setState({
+      projects: [{ id: "p", name: "p", dirs: ["D:\\work"], isolate: true, linkDirs: ["node_modules", "web/node_modules"] }],
+    });
+    st().broadcast("고쳐 줘");
+    await settle();
+    expect(bridge.workspacePrepare).toHaveBeenLastCalledWith("D:\\work", st().activeChat, "claude", [
+      "node_modules",
+      "web/node_modules",
+    ]);
+    st().setProjectTesting("p", { linkDirs: [] });
+    st().broadcast("또");
+    await settle();
+    expect(bridge.workspacePrepare).toHaveBeenLastCalledWith("D:\\work", st().activeChat, "claude", []);
   });
 
   it("분리를 끈 프로젝트는 원래 작업 폴더에서 실행하고 worktree 를 만들지 않는다", async () => {
@@ -713,8 +730,10 @@ describe("바뀐 내용 보기·적용·맞추기·지우기", () => {
   it("적용하면 원래 폴더에 반영하고 적용 시각을 남긴다 — 이미 적용한 변경은 다시 적용하지 않는다", async () => {
     const t = await ready();
     expect(await st().applyWorkspace("claude", t.id)).toBe(true);
+    // 처음부터 전부 적용하면 경로 없이 (턴 변경 전체) 보낸다
     expect(bridge.workspaceApply).toHaveBeenCalledWith("D:\\work", "D:\\wt\\claude", "base1", "head1");
     expect(lastTurn().workspace?.appliedAt).toBeTypeOf("number");
+    expect(lastTurn().workspace?.applied).toEqual(["a.ts", "b.ts"]);
     expect(lastToast()).toBe("Claude Code의 변경 파일 2개를 원래 폴더에 적용했습니다");
     await settle();
     expect(JSON.parse(disk.get(st().activeChat!)!).conversations.claude.turns[0].workspace.appliedAt).toBeTypeOf(
@@ -723,6 +742,61 @@ describe("바뀐 내용 보기·적용·맞추기·지우기", () => {
     expect(await st().applyWorkspace("claude", t.id)).toBe(false);
     expect(lastToast()).toBe("이 변경은 이미 원래 폴더에 적용했습니다");
     expect(bridge.workspaceApply).toHaveBeenCalledTimes(1);
+  });
+
+  it("고른 파일만 적용하면 그 경로만 보내 applied 에 남기고, 나머지를 적용하면 전부가 된다", async () => {
+    const t = await ready();
+    expect(await st().applyWorkspace("claude", t.id, ["b.ts"])).toBe(true);
+    expect(bridge.workspaceApply).toHaveBeenLastCalledWith("D:\\work", "D:\\wt\\claude", "base1", "head1", ["b.ts"]);
+    expect(lastTurn().workspace).toMatchObject({ applied: ["b.ts"], appliedAt: expect.any(Number) });
+    expect(lastToast()).toBe("Claude Code의 변경 파일 1개를 원래 폴더에 적용했습니다");
+    await settle();
+    expect(JSON.parse(disk.get(st().activeChat!)!).conversations.claude.turns[0].workspace.applied).toEqual(["b.ts"]);
+
+    // 이미 적용한 경로는 다시 보내지 않는다 — 전부(paths 없음)를 눌러도 남은 것만
+    expect(await st().applyWorkspace("claude", t.id)).toBe(true);
+    expect(bridge.workspaceApply).toHaveBeenLastCalledWith("D:\\work", "D:\\wt\\claude", "base1", "head1", ["a.ts"]);
+    // 바뀐 파일 순서대로 남는다
+    expect(lastTurn().workspace?.applied).toEqual(["a.ts", "b.ts"]);
+    expect(await st().applyWorkspace("claude", t.id, ["a.ts"])).toBe(false);
+    expect(lastToast()).toBe("이 변경은 이미 원래 폴더에 적용했습니다");
+    expect(bridge.workspaceApply).toHaveBeenCalledTimes(2);
+  });
+
+  it("고른 것 가운데 바뀐 파일 목록에 없는 경로는 보내지 않고, 남는 것이 없으면 적용하지 않는다", async () => {
+    const t = await ready();
+    expect(await st().applyWorkspace("claude", t.id, ["a.ts", "../secret", ":(glob)*"])).toBe(true);
+    expect(bridge.workspaceApply).toHaveBeenLastCalledWith("D:\\work", "D:\\wt\\claude", "base1", "head1", ["a.ts"]);
+    expect(await st().applyWorkspace("claude", t.id, [])).toBe(false);
+    expect(await st().applyWorkspace("claude", t.id, ["nope.ts"])).toBe(false);
+    expect(lastToast()).toBe("적용할 변경 내용이 없습니다");
+    expect(bridge.workspaceApply).toHaveBeenCalledTimes(1);
+    expect(lastTurn().workspace?.applied).toEqual(["a.ts"]);
+  });
+
+  it("일부만 적용하다 실패하면 applied 를 바꾸지 않는다", async () => {
+    const t = await ready();
+    await st().applyWorkspace("claude", t.id, ["a.ts"]);
+    const before = lastTurn().workspace!;
+    bridge.workspaceApply.mockRejectedValueOnce("[conflict] b.ts");
+    expect(await st().applyWorkspace("claude", t.id, ["b.ts"])).toBe(false);
+    expect(lastTurn().workspace).toEqual(before);
+  });
+
+  it("예전 기록(적용 시각만 있음)은 전부 적용한 것으로 보고 다시 적용하지 않는다", async () => {
+    const t = await ready();
+    useApp.setState((s) => ({
+      conversations: {
+        ...s.conversations,
+        claude: {
+          ...s.conversations.claude,
+          turns: s.conversations.claude.turns.map((x) => (x.id === t.id ? { ...x, workspace: { ...x.workspace!, appliedAt: 5 } } : x)),
+        },
+      },
+    }));
+    expect(await st().applyWorkspace("claude", t.id, ["a.ts"])).toBe(false);
+    expect(lastToast()).toBe("이 변경은 이미 원래 폴더에 적용했습니다");
+    expect(bridge.workspaceApply).not.toHaveBeenCalled();
   });
 
   it("적용하는 동안 다른 대화로 옮겨도 적용 시각을 그 대화에 담아 저장한다", async () => {

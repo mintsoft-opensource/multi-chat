@@ -78,7 +78,11 @@ export default function App() {
   const [demo] = useState(() => !isTauri());
 
   useEffect(() => {
-    void detect();
+    // 설치된 에이전트를 알아낸 뒤 로그인 상태를 한 번 확인한다 — 로그인이 필요한 에이전트는 보내기 전에 배지로 알린다.
+    // 둘 중 하나가 실패해도 배지가 없을 뿐이다 — 처리되지 않은 거절로 남기지 않는다.
+    void detect()
+      .then(() => useApp.getState().checkLogins())
+      .catch(() => {});
     void refreshSecrets();
   }, [detect, refreshSecrets]);
 

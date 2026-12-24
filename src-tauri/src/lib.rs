@@ -24,8 +24,10 @@ pub fn run() {
         .manage(runner::Runs::default())
         .invoke_handler(tauri::generate_handler![
             runner::detect_agents,
+            runner::agent_auth_status,
             runner::run_process,
             runner::run_install,
+            runner::workspace_test,
             runner::running_installs,
             runner::cancel_run,
             runner::cancel_stale_runs,
@@ -44,7 +46,9 @@ pub fn run() {
             i18n::set_locale,
             workspace::workspace_probe,
             workspace::workspace_prepare,
+            workspace::workspace_link,
             workspace::workspace_capture,
+            workspace::workspace_settle,
             workspace::workspace_diff,
             workspace::workspace_apply,
             workspace::workspace_sync,
@@ -61,6 +65,9 @@ pub fn run() {
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
                 app.state::<runner::Runs>().kill_all();
+                // 앱 데이터 폴더에 원래 폴더로 가는 연결을 남기지 않는다 — Windows 제거 프로그램의 앱 데이터 삭제가
+                // 그 연결을 따라 들어가지 않게 (workspace::unlink_on_exit).
+                workspace::unlink_on_exit(app);
             }
         });
 }

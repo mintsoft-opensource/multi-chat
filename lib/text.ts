@@ -29,3 +29,9 @@ export function utf8Length(text: string): number {
   }
   return n;
 }
+
+/** 겹치지 않는 id (대화·턴·알림·실행 id). */
+export const newId = () =>
+  typeof crypto !== "undefined" && "randomUUID" in crypto
+    ? crypto.randomUUID()
+    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;

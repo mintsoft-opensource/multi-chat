@@ -25,6 +25,12 @@ export function RoundTag({ seq, className }: { seq: number; className?: string }
   );
 }
 
+/** 질문 띠 둘째 줄의 단추 (차이 보기 · 합쳐 정리하기 · 서로 검토시키기 · 테스트 실행) — 글과 그림만 있는 조용한 단추. */
+export const stripButton =
+  "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-[13px] transition-colors duration-[120ms] [&_svg]:size-3.5";
+export const stripOn = "text-fg-2 hover:bg-raised hover:text-fg";
+export const stripOff = "cursor-not-allowed text-fg-4";
+
 /** 서로 검토의 표시 — 질문 띠의 단추, 검토 질문의 머리, 칸 안의 검토 요청 줄이 같은 그림을 쓴다. */
 export const ReviewIcon = MessagesSquare;
 

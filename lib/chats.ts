@@ -7,7 +7,7 @@
 import { reviveAttachments } from "./attachments";
 import { t as tr } from "./i18n";
 import { safeSlice } from "./text";
-import type { Conversation, FreshRecipe, Round, Turn, TurnWorkspace } from "./store";
+import type { Conversation, FreshRecipe, Round, Turn, TurnTest, TurnWorkspace } from "./store";
 
 export interface ChatMeta {
   id: string;
@@ -43,6 +43,8 @@ export const TURN_KEEP = 200;
 const LOG_KEEP = 30;
 const ACTIVITY_KEEP = 200;
 const DETAIL_MAX = 4000;
+/** 테스트 결과에 남기는 출력 줄 수 (끝부분). 스토어가 받는 동안에도 이만큼만 둔다. */
+export const TEST_OUTPUT_KEEP = 200;
 const TITLE_MAX = 120;
 const PROMPT_MAX = 300;
 
@@ -92,19 +94,62 @@ export function serializeChat(
 /**
  * 파일에서 읽은 작업 폴더 기록. 모양이 틀리면 버린다.
  * 바뀐 내용을 확인하는 중(pending)에 저장된 채 앱이 닫혔으면 확인은 끝나지 않은 것 — 확인하지 못한 기록으로 닫는다.
+ * 적용한 경로(applied): 고른 파일만 적용하기 전의 예전 기록은 적용 시각(appliedAt)만 있다 — 그때는 바뀐 파일을 전부
+ * 적용한 것이므로 전부로 채운다. 모양이 틀린 applied 도 적용 시각으로 다시 판단한다.
  */
 function reviveWorkspace(raw: unknown): TurnWorkspace | undefined {
   if (!raw || typeof raw !== "object") return undefined;
-  const w = raw as Partial<TurnWorkspace>;
+  const { applied: rawApplied, ...w } = raw as Partial<TurnWorkspace> & { applied?: unknown };
   if (typeof w.source !== "string" || typeof w.root !== "string" || typeof w.base !== "string") return undefined;
-  if (!w.pending) return { ...w, source: w.source, root: w.root, base: w.base };
+  if (!w.pending) {
+    const applied =
+      stringList(rawApplied) ??
+      (typeof w.appliedAt === "number" && Array.isArray(w.files) ? w.files.map((f) => f?.path).filter(isString) : undefined);
+    return { ...w, source: w.source, root: w.root, base: w.base, ...(applied ? { applied } : {}) };
+  }
   const { pending: _pending, head: _head, files: _files, ...rest } = w;
   return { ...rest, source: w.source, root: w.root, base: w.base, error: rest.error ?? tr("chats.wsInterrupted") };
 }
 
+const isString = (v: unknown): v is string => typeof v === "string";
+
+/**
+ * 원래 폴더에 적용한 파일 (FileChange.path). 고른 파일만 적용하기 전의 예전 기록은 적용 시각(appliedAt)만 있다 —
+ * 그때는 바뀐 파일을 전부 적용한 것이다.
+ */
+export function appliedPaths(ws: Pick<TurnWorkspace, "applied" | "appliedAt" | "files">): string[] {
+  if (ws.applied) return ws.applied;
+  return ws.appliedAt ? (ws.files ?? []).map((f) => f.path) : [];
+}
+
 /** 문자열만 담긴 배열이면 그대로, 아니면 undefined. */
-const stringList = (v: unknown): string[] | undefined =>
-  Array.isArray(v) && v.every((x) => typeof x === "string") ? v : undefined;
+const stringList = (v: unknown): string[] | undefined => (Array.isArray(v) && v.every(isString) ? v : undefined);
+
+const TEST_STATUSES: readonly TurnTest["status"][] = ["running", "passed", "failed", "error", "cancelled"];
+
+/**
+ * 파일에서 읽은 테스트 결과 — 모양이 틀리면 버린다. 출력은 끝 TEST_OUTPUT_KEEP 줄만 (깨졌으면 비운다).
+ * 테스트가 도는 중에 저장된 채 앱이 닫혔으면 그 테스트는 끝나지 않았다 — '중지됨'으로 닫는다.
+ */
+function reviveTest(raw: unknown, savedAt: number | null): TurnTest | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const r = raw as Record<string, unknown>;
+  const status = TEST_STATUSES.find((s) => s === r.status);
+  if (typeof r.command !== "string" || !status || typeof r.startedAt !== "number") return undefined;
+  const exitCode = typeof r.exitCode === "number" || r.exitCode === null ? r.exitCode : undefined;
+  const endedAt = typeof r.endedAt === "number" ? r.endedAt : undefined;
+  const test: TurnTest = {
+    command: r.command,
+    status,
+    ...(exitCode !== undefined ? { exitCode } : {}),
+    output: (stringList(r.output) ?? []).slice(-TEST_OUTPUT_KEEP),
+    startedAt: r.startedAt,
+    ...(endedAt !== undefined ? { endedAt } : {}),
+    ...(typeof r.head === "string" ? { head: r.head } : {}),
+  };
+  if (status !== "running") return test;
+  return { ...test, status: "cancelled", endedAt: endedAt ?? savedAt ?? test.startedAt };
+}
 
 /**
  * 파일에서 읽은 다시 보내기 재료(FreshRecipe) — 모양이 맞을 때만 남긴다. 깨진 재료로 다시 보내면 프롬프트를 만들다
@@ -133,17 +178,20 @@ function reviveTurn(raw: Partial<Turn>, savedAt: number | null): Turn | null {
     workspace: rawWorkspace,
     attachments: rawAttachments,
     fresh: rawFresh,
+    test: rawTest,
     freshPrompt: _oldFresh,
     ...rest
   } = raw as Partial<Turn> & { freshPrompt?: unknown };
   const workspace = reviveWorkspace(rawWorkspace);
   const attachments = reviveAttachments(rawAttachments);
   const fresh = reviveFresh(rawFresh);
+  const test = reviveTest(rawTest, savedAt);
   const t: Turn = {
     ...rest,
     ...(workspace ? { workspace } : {}),
     ...(attachments ? { attachments } : {}),
     ...(fresh ? { fresh } : {}),
+    ...(test ? { test } : {}),
     id: raw.id,
     agentId: raw.agentId,
     prompt: typeof raw.prompt === "string" ? raw.prompt : "",

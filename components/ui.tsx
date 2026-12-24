@@ -10,6 +10,7 @@ import {
   type ReactNode,
 } from "react";
 import clsx from "clsx";
+import { Check, Minus } from "lucide-react";
 
 const STEP: Record<string, number> = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 };
 
@@ -215,6 +216,34 @@ export function Switch({
         )}
       />
     </button>
+  );
+}
+
+/**
+ * 체크 상자의 그림 — 고름(흰 면에 ✓) · 일부만 고름(흰 면에 −) · 안 고름(외곽만).
+ * 그림만 그린다: 누르는 요소(role="checkbox", aria-checked)는 쓰는 쪽이 감싼다.
+ */
+export function CheckMark({ state, disabled }: { state: boolean | "mixed"; disabled?: boolean }) {
+  return (
+    <span
+      aria-hidden
+      className={clsx(
+        "flex size-4 shrink-0 items-center justify-center rounded-[4px]",
+        state
+          ? disabled
+            ? "bg-fg-4 text-chassis"
+            : "bg-fg text-chassis"
+          : disabled
+            ? "shadow-[inset_0_0_0_1px_var(--color-line-2)]"
+            : "shadow-[inset_0_0_0_1px_var(--color-line-strong)]",
+      )}
+    >
+      {state === "mixed" ? (
+        <Minus className="size-3" strokeWidth={3} />
+      ) : (
+        state && <Check className="size-3" strokeWidth={3} />
+      )}
+    </span>
   );
 }
 

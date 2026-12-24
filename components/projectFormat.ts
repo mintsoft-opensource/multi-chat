@@ -66,6 +66,17 @@ export function fullTime(at: number): string {
   return f.format(at);
 }
 
+/** 오늘이면 시각만, 아니면 날짜까지 (적용한 때 · 한도가 풀리는 때). now 는 '오늘'의 기준. */
+export function shortTime(at: number, now = Date.now()): string {
+  const sameDay = new Date(at).toDateString() === new Date(now).toDateString();
+  return new Intl.DateTimeFormat(
+    intlLocale(),
+    sameDay
+      ? { hour: "numeric", minute: "2-digit" }
+      : { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" },
+  ).format(at);
+}
+
 /** 마지막 질문이 언제였는지: 방금 · N분 전 · N시간 전 · N일 전 · 그보다 오래면 날짜. */
 export function relativeTime(at: number, now: number): string {
   const d = Math.max(0, now - at);

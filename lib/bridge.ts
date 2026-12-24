@@ -15,22 +15,29 @@ import {
   mockSavePastedImage,
   mockSecretStatus,
   mockSetSecret,
+  mockAgentAuthStatus,
   mockWorkspaceCapture,
   mockWorkspaceCopies,
   mockWorkspaceDiff,
+  mockWorkspaceLink,
   mockWorkspacePrepare,
   mockWorkspaceRemove,
+  mockWorkspaceSettle,
   mockWorkspaceSync,
+  mockWorkspaceTest,
 } from "./mock";
 import type {
   AgentStatus,
   Attachment,
+  AuthProbeResult,
   ProcessRequest,
   RunEvent,
   SecretStatus,
+  TestRequest,
   WorkspaceCapture,
   WorkspaceDiff,
   WorkspaceInfo,
+  WorkspaceLinks,
   WorkspaceSync,
 } from "./tools";
 
@@ -535,10 +542,59 @@ export async function workspaceProbe(source: string): Promise<void> {
   await invoke("workspace_probe", { source });
 }
 
-/** 그 대화·에이전트의 worktree 를 준비한다 (경로가 정해져 있어 CLI 세션이 다음 질문에도 이어진다). */
-export async function workspacePrepare(source: string, chatId: string, agentId: string): Promise<WorkspaceInfo> {
+/**
+ * 그 대화·에이전트의 worktree 를 준비한다 (경로가 정해져 있어 CLI 세션이 다음 질문에도 이어진다).
+ * linkDirs: 준비한 뒤 원래 폴더의 것을 연결할 설치 폴더 (원래 폴더 기준 상대 경로, 예: node_modules) — workspaceLink 와 같은 규칙.
+ * 넘기지 않으면 그 인자를 보내지 않는다.
+ */
+export async function workspacePrepare(
+  source: string,
+  chatId: string,
+  agentId: string,
+  linkDirs?: string[],
+): Promise<WorkspaceInfo> {
   if (!isTauri()) return mockWorkspacePrepare(source, chatId, agentId);
-  return invoke<WorkspaceInfo>("workspace_prepare", { source, chatId, agentId });
+  return invoke<WorkspaceInfo>("workspace_prepare", { source, chatId, agentId, ...(linkDirs ? { linkDirs } : {}) });
+}
+
+/**
+ * 원래 폴더(source)의 설치 폴더를 에이전트 작업 폴더(root)에 연결한다 (Windows junction · 그 밖은 symlink). linkDirs 는 원래 폴더
+ * 기준 상대 경로이고, 사본 안의 같은 자리(WorkspaceInfo.dir 아래)에 연결한다. 원래 폴더에 있고 git 이 무시하는 경로이고 사본에
+ * 아직 없을 때만 연결한다 — 사본에 진짜 폴더가 있으면 그대로 둔다. 이번에 연결했거나 이미 연결돼 있는 경로(원래 폴더 기준)와,
+ * 올바르지 않아(저장소 밖·원래 폴더 자신이나 그 위 등) 건너뛴 항목의 까닭을 돌려준다 — 그런 항목이 있어도 나머지는 연결한다.
+ */
+export async function workspaceLink(source: string, root: string, linkDirs: string[]): Promise<WorkspaceLinks> {
+  if (!isTauri()) return mockWorkspaceLink(source, root, linkDirs);
+  return invoke<WorkspaceLinks>("workspace_link", { source, root, linkDirs });
+}
+
+/**
+ * 에이전트 작업 폴더(request.root) 안의 원래 폴더(request.source) 자리에서 테스트 명령을 돌린다 — OS 셸(Windows 는 cmd.exe:
+ * `&&` 와 종료 코드를 그대로), 시간 제한 없음. 프로세스를 띄우면 바로 돌아오고 출력·종료는 onEvent 로 흘러온다 (exit 의 code 0 =
+ * 통과). cancelRun(request.runId) 로 중지한다. 에이전트 실행처럼 이 화면의 토큰을 붙여, 새로고침하면 남은 테스트가 멈춘다.
+ */
+export async function workspaceTest(request: TestRequest, onEvent: (e: RunEvent) => void): Promise<void> {
+  if (!isTauri()) return mockWorkspaceTest(request, onEvent);
+  const channel = new Channel<RunEvent>();
+  channel.onmessage = onEvent;
+  await invoke("workspace_test", { request: { ...request, owner: PAGE_TOKEN }, onEvent: channel });
+}
+
+/**
+ * 에이전트의 로그인 상태 확인 명령(AgentDef.authCheck.args)을 짧은 시간 제한으로 실행한다. 실행 파일은 감지와 같은 방식으로
+ * 찾는다 (exePath: 설정에서 지정한 경로). 실행하지 못했거나 시간 초과·오류면 null — 그때는 아무 표시도 하지 않는다.
+ */
+export async function agentAuthStatus(
+  program: string,
+  exePath: string | null,
+  args: string[],
+): Promise<AuthProbeResult | null> {
+  try {
+    if (!isTauri()) return await mockAgentAuthStatus(program);
+    return await invoke<AuthProbeResult>("agent_auth_status", { probe: { program, exePath, args } });
+  } catch {
+    return null;
+  }
 }
 
 /** 턴이 끝난 뒤 worktree 상태를 커밋으로 남기고 base 와 견줘 바뀐 파일을 돌려준다. */
@@ -547,16 +603,36 @@ export async function workspaceCapture(root: string, base: string): Promise<Work
   return invoke<WorkspaceCapture>("workspace_capture", { root, base });
 }
 
+/**
+ * 테스트가 끝난 뒤(시작했던 테스트만) 에이전트 작업 폴더에 남은 것(테스트의 산출물)을 어느 턴에도 속하지 않는 커밋으로 남긴다 —
+ * 다음 턴의 기준(base)이 그 위에 서서 테스트가 만든 파일이 다음 턴의 변경으로 섞이지 않는다. 앞 턴들의 base..head 는 그대로다.
+ * 새로 만든 커밋(테스트 기록의 head 로 쓴다), 남은 것이 없으면 null.
+ */
+export async function workspaceSettle(root: string): Promise<string | null> {
+  if (!isTauri()) return mockWorkspaceSettle(root);
+  return invoke<string | null>("workspace_settle", { root });
+}
+
 /** base..head 의 통합 차이 (unified diff). 너무 길면 잘라서 truncated. */
 export async function workspaceDiff(root: string, base: string, head: string): Promise<WorkspaceDiff> {
   if (!isTauri()) return mockWorkspaceDiff(root, base, head);
   return invoke<WorkspaceDiff>("workspace_diff", { root, base, head });
 }
 
-/** base..head 의 변경을 원래 작업 폴더(source)에 적용한다. 충돌하면 지금 언어의 오류 글로 거절된다. */
-export async function workspaceApply(source: string, root: string, base: string, head: string): Promise<void> {
+/**
+ * base..head 의 변경을 원래 작업 폴더(source)에 적용한다. 충돌하면 지금 언어의 오류 글로 거절된다.
+ * paths: 적용할 파일 (FileChange.path — 이름 바꾼 파일은 새 경로). 넘기지 않으면 그 인자를 보내지 않고 턴의 변경 전체를 적용한다.
+ * 백엔드는 base..head 의 변경 목록에 없는 경로를 거절한다.
+ */
+export async function workspaceApply(
+  source: string,
+  root: string,
+  base: string,
+  head: string,
+  paths?: string[],
+): Promise<void> {
   if (!isTauri()) return;
-  await invoke("workspace_apply", { source, root, base, head });
+  await invoke("workspace_apply", { source, root, base, head, ...(paths ? { paths } : {}) });
 }
 
 /** 그 대화의 에이전트 worktree 를 모두 지금 원래 폴더 상태로 되돌린다. 맞춘 개수와 옮기지 못한 큰 새 파일. */

@@ -183,3 +183,44 @@ describe("API 키 환경 변수", () => {
     expect(envCatalog([def]).map((c) => c.spec.name)).toEqual(["MY_KEY", "OTHER_TOKEN"]);
   });
 });
+
+describe("로그인 상태 확인 (authCheck) — 실제 출력으로", () => {
+  const check = (id: string) => preset(id).authCheck!;
+
+  it("claude: `claude auth status` 의 JSON loggedIn", () => {
+    expect(check("claude").args).toEqual(["auth", "status"]);
+    const real = '{\n  "loggedIn": true,\n  "authMethod": "claude.ai",\n  "apiProvider": "firstParty"\n}\n';
+    expect(check("claude").loggedIn(0, real)).toBe(true);
+    expect(check("claude").loggedIn(1, '{"loggedIn": false}')).toBe(false);
+    // 앞뒤에 다른 줄이 섞여도 JSON 만 읽는다
+    expect(check("claude").loggedIn(0, `update available\n${real}`)).toBe(true);
+    expect(check("claude").loggedIn(0, "not json")).toBeNull();
+    expect(check("claude").loggedIn(0, '{"authMethod": "x"}')).toBeNull();
+    expect(check("claude").loggedIn(null, "")).toBeNull();
+  });
+
+  it("codex: `codex login status` 는 글을 stderr 로 내므로 종료 코드로 — 0 로그인됨, 1 로그인 안 됨, 그 밖은 모름", () => {
+    expect(check("codex").args).toEqual(["login", "status"]);
+    expect(check("codex").loggedIn(0, "")).toBe(true);
+    expect(check("codex").loggedIn(1, "")).toBe(false);
+    // 예전 버전처럼 명령을 모르면(clap 사용법 오류 = 2) 로그인 여부를 알 수 없다
+    expect(check("codex").loggedIn(2, "")).toBeNull();
+    expect(check("codex").loggedIn(null, "")).toBeNull();
+  });
+
+  it("qwen: `qwen auth status` 의 인증 방식 줄 — 로그인 안 됨이 분명할 때만 false, 모르면 null", () => {
+    expect(check("qwen").args).toEqual(["auth", "status"]);
+    const real =
+      "\n=== Authentication Status ===\n✓ Authentication Method: Qwen OAuth\n  Type: Free tier (discontinued 2026-04-15)\n  Limit: No longer available\n";
+    expect(check("qwen").loggedIn(0, real)).toBe(true);
+    expect(check("qwen").loggedIn(0, "=== Authentication Status ===\n✗ No authentication method configured.\n")).toBe(false);
+    expect(check("qwen").loggedIn(1, "Not logged in")).toBe(false);
+    expect(check("qwen").loggedIn(0, "something else")).toBeNull();
+  });
+
+  it("확인 명령이 없는 CLI(Gemini 등)·커스텀 에이전트는 묻지 않는다", () => {
+    expect(preset("gemini").authCheck).toBeUndefined();
+    expect(PRESETS.filter((p) => p.authCheck).map((p) => p.id)).toEqual(["claude", "codex", "qwen"]);
+    expect(customToDef({ id: "c", name: "x", program: "x", argsTemplate: "", parser: "text", color: "#fff" }).authCheck).toBeUndefined();
+  });
+});

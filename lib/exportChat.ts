@@ -4,7 +4,7 @@
  * 문서 순서: 제목 · 날짜 · 프로젝트 폴더 → 질문(모두에게 보낸 것)마다 에이전트별 답변 →
  * 그 질문 뒤에 한 에이전트에게만 이어서 물은 것. 시간 순서를 그대로 따른다.
  */
-import type { ChatSession } from "./chats";
+import { appliedPaths, type ChatSession } from "./chats";
 import { formatNumber, t as tr, tn } from "./i18n";
 import type { Round, Turn } from "./store";
 import { safeSlice } from "./text";
@@ -87,7 +87,8 @@ function changedLine(t: Turn): string {
   if (!files?.length) return "";
   const shown = files.slice(0, CHANGED_MAX).map((f) => code(f.path));
   if (files.length > CHANGED_MAX) shown.push(tr("common.more", { n: files.length - CHANGED_MAX }));
-  const applied = t.workspace?.appliedAt ? tr("export.applied") : "";
+  const n = appliedPaths(t.workspace!).length;
+  const applied = !n ? "" : n >= files.length ? tr("export.applied") : tr("export.appliedSome", { n, total: files.length });
   return `_${tn("export.changed", files.length, { files: shown.join(", ") })}${applied}_`;
 }
 

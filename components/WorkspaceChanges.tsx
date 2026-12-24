@@ -1,15 +1,26 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import clsx from "clsx";
-import { ChevronDown, CircleCheck, FileDiff, FileX, FolderInput, LoaderCircle, Split, TriangleAlert } from "lucide-react";
+import {
+  ChevronDown,
+  CircleCheck,
+  CircleDashed,
+  FileDiff,
+  FileX,
+  FolderInput,
+  LoaderCircle,
+  Split,
+  TriangleAlert,
+} from "lucide-react";
 import { create } from "zustand";
 import type { AgentDef } from "@/lib/agents";
-import { formatNumber, intlLocale, relocalize, t as tr, tn, useT, type MessageKey } from "@/lib/i18n";
-import { useApp, type FileChange, type Turn } from "@/lib/store";
+import { formatNumber, relocalize, t as tr, tn, useT, type MessageKey } from "@/lib/i18n";
+import { useApp, type FileChange, type Turn, type TurnWorkspace } from "@/lib/store";
 import { WORKSPACE_SKIP_LIMIT } from "@/lib/tools";
 import { formatBytes } from "./Attachments";
-import { fullTime, shortPath } from "./projectFormat";
+import { applyProgress } from "./changePick";
+import { fullTime, shortPath, shortTime } from "./projectFormat";
 import { Button } from "./ui";
 
 /**
@@ -59,17 +70,6 @@ export function changeTotals(files: readonly FileChange[] | undefined) {
     removed += f.removed ?? 0;
   }
   return { count: files?.length ?? 0, added, removed };
-}
-
-/** 오늘이면 시각만, 아니면 날짜까지. */
-export function shortTime(at: number, now = Date.now()): string {
-  const sameDay = new Date(at).toDateString() === new Date(now).toDateString();
-  return new Intl.DateTimeFormat(
-    intlLocale(),
-    sameDay
-      ? { hour: "numeric", minute: "2-digit" }
-      : { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" },
-  ).format(at);
 }
 
 /** +더한 줄 −지운 줄. 줄 수가 없으면(바이너리뿐) 아무것도 그리지 않고, 한쪽이 0 이면 그쪽은 색을 뺀다. */
@@ -145,36 +145,71 @@ export function SkippedNote({ paths: raw, className }: { paths: readonly string[
 /**
  * "원래 폴더에 적용" — 누르면 그 자리에서 한 번 더 묻고(어디에 무엇을), 적용한 뒤에는 언제 적용했는지를 남긴다.
  * 답변 아래 요약과 "변경 보기" 대화상자 양쪽에 놓인다.
+ * paths 를 주면 그 가운데 아직 적용하지 않은 파일만 적용한다 ("선택한 N개 적용" — 대화상자에서 파일을 골랐을 때).
+ * 없으면 아직 적용하지 않은 파일 전부. 일부만 적용한 턴은 "5개 중 3개 적용함"과 남은 파일을 적용하는 단추를 함께 보인다
+ * (infoLast = 그 글을 단추 뒤에 둔다).
+ * fallbackFocusId = 적용·취소 뒤에 돌아갈 단추가 없거나 꺼져 있을 때 포커스를 넘길 요소의 id (대화상자의 "모두 고르기").
  */
-export function ApplyControl({ turn, name, className }: { turn: Turn; name: string; className?: string }) {
+export function ApplyControl({
+  turn,
+  name,
+  paths,
+  infoLast,
+  fallbackFocusId,
+  className,
+}: {
+  turn: Turn;
+  name: string;
+  paths?: readonly string[];
+  infoLast?: boolean;
+  fallbackFocusId?: string;
+  className?: string;
+}) {
   const t = useT();
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const start = useRef<HTMLButtonElement>(null);
+  /** 적용한 결과를 적은 글 ("원래 폴더에 적용함" · "N개 중 M개 적용함") — 포커스가 갈 단추가 없을 때 여기로 보낸다. */
+  const note = useRef<HTMLParagraphElement>(null);
   const ws = turn.workspace;
   if (!ws) return null;
-  const { count } = changeTotals(ws.files);
+  const { total, done, rest } = applyProgress(ws);
+  // 이번에 적용할 파일 — 이미 적용한 파일은 다시 보내지 않는다.
+  const todo = paths ? rest.filter((p) => paths.includes(p)) : rest;
+  const count = todo.length;
 
-  if (ws.appliedAt)
+  // 다 적용했는지는 적용한 파일 목록(appliedPaths)으로만 가린다 — 적용 시각은 일부만 적용해도 남으므로 글에만 쓴다.
+  if (!rest.length && (total > 0 || ws.appliedAt))
     return (
       <p
-        title={fullTime(ws.appliedAt)}
-        className="inline-flex min-h-7 shrink-0 items-center gap-1.5 text-xs whitespace-nowrap text-fg-2 tabular-nums"
+        ref={note}
+        tabIndex={-1}
+        title={ws.appliedAt ? fullTime(ws.appliedAt) : undefined}
+        // 적용한 뒤 포커스를 받는 글 — 누르는 것이 아니라서 테두리 대신, 키보드로 왔을 때 글에 옅은 밑줄을 긋는다.
+        className="inline-flex min-h-7 shrink-0 items-center gap-1.5 text-xs whitespace-nowrap text-fg-2 tabular-nums outline-none focus-visible:underline focus-visible:decoration-fg-3 focus-visible:underline-offset-[3px]"
       >
         <CircleCheck aria-hidden className="size-3.5 shrink-0 text-ok" />
-        {t("changes.applied", { time: shortTime(ws.appliedAt) })}
+        {ws.appliedAt ? t("changes.applied", { time: shortTime(ws.appliedAt) }) : t("changes.appliedMark")}
       </p>
     );
 
-  /** 묻는 줄을 접고, 사라진 단추 대신 처음의 적용 단추로 포커스를 돌려준다. */
+  /**
+   * 묻는 줄을 접고, 사라진 단추 대신 처음의 적용 단추로 포커스를 돌려준다. 그 단추가 없거나(전부 적용함) 꺼져 있으면
+   * (고른 파일이 남지 않음) 포커스가 갈 곳을 잃지 않게 넘겨받은 자리(fallbackFocusId)로, 그것도 없으면 결과 글로 보낸다.
+   */
   const back = () => {
     setConfirming(false);
-    requestAnimationFrame(() => start.current?.focus());
+    requestAnimationFrame(() => {
+      const button = start.current;
+      if (button && !button.disabled) return button.focus();
+      const fallback = fallbackFocusId ? document.getElementById(fallbackFocusId) : null;
+      (fallback ?? note.current)?.focus();
+    });
   };
   const apply = async () => {
     setBusy(true);
-    // 결과(성공·충돌 등)는 스토어가 알림으로 알린다. 적용됐으면 턴에 appliedAt 이 남아 위의 상태로 바뀐다.
-    await useApp.getState().applyWorkspace(turn.agentId, turn.id);
+    // 결과(성공·충돌 등)는 스토어가 알림으로 알린다. 적용됐으면 턴에 적용한 파일이 남아 위의 상태로 바뀐다.
+    await useApp.getState().applyWorkspace(turn.agentId, turn.id, paths ? todo : undefined);
     setBusy(false);
     back();
   };
@@ -211,16 +246,79 @@ export function ApplyControl({ turn, name, className }: { turn: Turn; name: stri
 
   const ready = !ws.pending && !!ws.head && count > 0;
   return (
-    <Button
-      ref={start}
-      size="sm"
-      disabled={!ready}
-      title={ws.pending ? t("changes.pending") : undefined}
-      onClick={() => setConfirming(true)}
-    >
-      <FolderInput aria-hidden className="size-3.5" />
-      {t("changes.apply")}
-    </Button>
+    <>
+      {done > 0 && (
+        <p
+          ref={note}
+          tabIndex={-1}
+          title={ws.appliedAt ? fullTime(ws.appliedAt) : undefined}
+          className={clsx(
+            "inline-flex min-h-7 shrink-0 items-center gap-1.5 text-xs whitespace-nowrap text-fg-2 tabular-nums outline-none focus-visible:underline focus-visible:decoration-fg-3 focus-visible:underline-offset-[3px]",
+            infoLast && "order-last",
+          )}
+        >
+          <CircleCheck aria-hidden className="size-3.5 shrink-0 text-ok" />
+          {ws.appliedAt
+            ? t("changes.appliedSome", { n: done, total, time: shortTime(ws.appliedAt) })
+            : t("changes.appliedCount", { n: done, total })}
+        </p>
+      )}
+      <Button
+        ref={start}
+        size="sm"
+        disabled={!ready}
+        title={ws.pending ? t("changes.pending") : paths && !count ? t("changes.pickNone") : undefined}
+        onClick={() => setConfirming(true)}
+      >
+        <FolderInput aria-hidden className="size-3.5" />
+        {paths ? tn("changes.applySelected", count) : done > 0 ? tn("changes.applyRest", count) : t("changes.apply")}
+      </Button>
+    </>
+  );
+}
+
+/**
+ * 파일 수 조각의 앞 그림과 글 — 전부 적용했으면 ✓ 와 "파일 N개", 일부만 적용했으면 "3/5 적용", 아니면 "파일 N개".
+ * 칸 머리줄의 조각(PanelChanges)과 "변경 보기"의 에이전트 칩이 함께 쓴다.
+ * narrow = 좁은 칸(@container/panel)에서는 숫자만 남긴다. idle = 적용한 것이 없을 때 앞에 둘 그림.
+ */
+export function AppliedCount({
+  ws,
+  narrow,
+  idle,
+}: {
+  ws: Pick<TurnWorkspace, "files" | "applied" | "appliedAt">;
+  narrow?: boolean;
+  idle?: ReactNode;
+}) {
+  const t = useT();
+  const { total, done } = applyProgress(ws);
+  const some = done > 0 && done < total;
+  return (
+    <>
+      {some ? (
+        // 가장 좁은 칸에서는 "2/4"만으로 일부 적용임이 읽히므로 그림을 뺀다 (에이전트 이름이 잘리지 않게).
+        <CircleDashed
+          aria-hidden
+          className={clsx("size-3.5 shrink-0 text-fg-3", narrow && "@max-[400px]/panel:hidden")}
+        />
+      ) : done > 0 ? (
+        <>
+          <CircleCheck aria-hidden className="size-3.5 shrink-0 text-ok" />
+          <span className="sr-only">{t("changes.appliedMark")}</span>
+        </>
+      ) : (
+        idle
+      )}
+      <span className={narrow ? "@max-[440px]/panel:sr-only" : undefined}>
+        {some ? t("changes.appliedCount", { n: done, total }) : tn("changes.filesShort", total)}
+      </span>
+      {narrow && (
+        <span aria-hidden className="hidden @max-[440px]/panel:inline">
+          {some ? `${formatNumber(done)}/${formatNumber(total)}` : formatNumber(total)}
+        </span>
+      )}
+    </>
   );
 }
 
@@ -286,7 +384,7 @@ export function TurnChanges({ turn, def }: { turn: Turn; def: AgentDef }) {
             <FileDiff aria-hidden className="size-3.5" />
             {t("changes.view")}
           </Button>
-          <ApplyControl turn={turn} name={def.name} className="basis-full" />
+          <ApplyControl turn={turn} name={def.name} infoLast className="basis-full" />
         </div>
       </div>
     </section>
@@ -328,25 +426,16 @@ export function PanelChanges({ turn }: { turn: Turn | undefined }) {
     );
 
   const { count, added, removed } = changeTotals(ws.files);
+  const { total, done } = applyProgress(ws);
+  const partly = done > 0 && done < total ? t("changes.appliedSomeTitle", { n: done, total }) : "";
   return (
     <button
       type="button"
-      title={[tn("changes.chipTitle", count), skipped].filter(Boolean).join("\n")}
+      title={[tn("changes.chipTitle", count), partly, skipped].filter(Boolean).join("\n")}
       onClick={() => openChanges({ agentId: turn.agentId, turnId: turn.id })}
       className="inline-flex h-6 shrink-0 items-center gap-1.5 rounded px-1.5 text-xs whitespace-nowrap text-fg-2 tabular-nums transition-colors duration-[120ms] hover:bg-raised hover:text-fg"
     >
-      {ws.appliedAt ? (
-        <>
-          <CircleCheck aria-hidden className="size-3.5 text-ok" />
-          <span className="sr-only">{t("changes.appliedMark")}</span>
-        </>
-      ) : (
-        <Split aria-hidden className="size-3.5 text-fg-3" />
-      )}
-      <span className="@max-[440px]/panel:sr-only">{tn("changes.filesShort", count)}</span>
-      <span aria-hidden className="hidden @max-[440px]/panel:inline">
-        {formatNumber(count)}
-      </span>
+      <AppliedCount ws={ws} narrow idle={<Split aria-hidden className="size-3.5 text-fg-3" />} />
       <ChangeStat added={added} removed={removed} />
     </button>
   );

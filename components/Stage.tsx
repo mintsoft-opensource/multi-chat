@@ -18,14 +18,16 @@ import { PRESETS, type AgentDef } from "@/lib/agents";
 import { rich, tn, useT, type MessageKey } from "@/lib/i18n";
 import { MIN_ROW, gridColumns } from "@/lib/layout";
 import { finishedIds, laneGeometry, type Race } from "@/lib/race";
-import { convOf, isBusy, reviewCandidates, useAgent, useAgents, useApp } from "@/lib/store";
+import { convOf, isBusy, reviewCandidates, testTargets, useAgent, useAgents, useApp } from "@/lib/store";
 import { fmtSec } from "@/lib/useNow";
 import { AgentPanel } from "./AgentPanel";
 import { SentAttachments } from "./Attachments";
 import { BROADCAST_INPUT_ID } from "./Composer";
 import { openProjectMenu } from "./ProjectMenu";
 import { oneLine } from "./projectFormat";
-import { ReviewIcon, RoundTag, roundTitle } from "./Round";
+import { ReviewIcon, RoundTag, roundTitle, stripButton, stripOff, stripOn } from "./Round";
+import { RoundTests } from "./RoundTests";
+import { SavePromptButton } from "./SavedPrompts";
 import { AgentTip, Button, floatClass, rovingKeyDown } from "./ui";
 
 export type StageMode = "setup" | "welcome" | "panes";
@@ -328,11 +330,6 @@ function FinishBars({ race, now }: { race: Race; now: number }) {
   );
 }
 
-const stripButton =
-  "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-[13px] transition-colors duration-[120ms] [&_svg]:size-3.5";
-const stripOn = "text-fg-2 hover:bg-raised hover:text-fg";
-const stripOff = "cursor-not-allowed text-fg-4";
-
 /** "합쳐 정리하기" — 끝난 답변들을 한 에이전트에게 보내 비교·정리를 맡긴다. 맡길 에이전트를 고르는 메뉴. */
 function SynthMenu({
   roundId,
@@ -554,7 +551,8 @@ function ReviewMenu({ roundId, describedBy }: { roundId: string; describedBy?: s
 
 /**
  * 질문 띠의 둘째 줄 — 답변들을 견주는 도구. 답변이 둘 이상 끝나야 쓸 수 있고, 그 전에는 왜 못 쓰는지 옆에 적는다.
- * 좋은 답으로 표시한 에이전트가 있으면 같은 줄 끝에 보인다 (표시는 각 답변 아래에서 한다).
+ * 좋은 답으로 표시한 에이전트가 있으면 이어서 보인다 (표시는 각 답변 아래에서 한다).
+ * 같은 줄 끝에는 테스트 조각(RoundTests)이 붙는다 — 줄은 RoundHeader 가 감싼다.
  */
 function RoundTools({ race, visible }: { race: Race; visible: AgentDef[] }) {
   const t = useT();
@@ -565,7 +563,7 @@ function RoundTools({ race, visible }: { race: Race; visible: AgentDef[] }) {
   const bestDef = useAgent(best ?? "");
   const { openCompare } = useApp.getState();
   return (
-    <div className="mt-1.5 -ml-2 flex flex-wrap items-center gap-x-1 gap-y-0.5">
+    <>
       <button
         type="button"
         disabled={!ready}
@@ -598,7 +596,7 @@ function RoundTools({ race, visible }: { race: Race; visible: AgentDef[] }) {
           <span className="truncate text-fg-2">{bestDef.name}</span>
         </span>
       )}
-    </div>
+    </>
   );
 }
 
@@ -623,6 +621,7 @@ function RoundHeader({ race, now, visible }: { race: Race; now: number; visible:
   const stopped = count("cancelled");
   const fastest = entries.find(([, e]) => e.rank === 1);
   const fastestDef = useAgent(fastest?.[0] ?? "");
+  const testable = useApp((s) => testTargets(s, round.id).length > 0);
   const progress =
     total === 1
       ? t(STATE_LABEL[entries[0][1].turn.status])
@@ -632,20 +631,32 @@ function RoundHeader({ race, now, visible }: { race: Race; now: number; visible:
   return (
     <div className="flex shrink-0 items-center gap-6 border-b border-line py-3 pr-5 pl-5">
       <div className="min-w-0 flex-1">
-        <button
-          type="button"
-          onClick={() => setOpen((v) => !v)}
-          aria-expanded={open}
-          title={open ? t("common.collapse") : t("stage.showQuestion")}
-          className={clsx(
-            "block w-full rounded text-left text-[17px] leading-[26px] font-semibold tracking-[-0.02em] whitespace-pre-wrap text-fg",
-            !open && "line-clamp-2",
-          )}
-        >
-          <RoundTag seq={round.seq} className="mr-2 align-[2px]" />
-          {review && <ReviewIcon aria-hidden className="mr-1.5 inline size-[18px] align-[-3px] text-fg-2" />}
-          {roundTitle(round)}
-        </button>
+        {/* 질문 단추는 글 길이만큼만 차지한다 — 저장 단추가 질문 바로 뒤에 붙게. 그 뒤의 빈 자리도 눌러서 펼치고 접는다. */}
+        <div className="flex items-start gap-1.5">
+          <button
+            type="button"
+            onClick={() => setOpen((v) => !v)}
+            aria-expanded={open}
+            title={open ? t("common.collapse") : t("stage.showQuestion")}
+            className={clsx(
+              "block min-w-0 rounded text-left text-[17px] leading-[26px] font-semibold tracking-[-0.02em] whitespace-pre-wrap text-fg",
+              !open && "line-clamp-2",
+            )}
+          >
+            <RoundTag seq={round.seq} className="mr-2 align-[2px]" />
+            {review && <ReviewIcon aria-hidden className="mr-1.5 inline size-[18px] align-[-3px] text-fg-2" />}
+            {roundTitle(round)}
+          </button>
+          {/* 질문 저장 — 다음에 입력창의 자주 쓰는 질문에서 다시 꺼낸다 (앱이 만든 검토 질문은 저장할 것이 아니다). */}
+          {!review && <SavePromptButton text={round.prompt} className="-mt-px" />}
+          {/* 줄의 나머지 — 전에는 질문 단추가 줄 전체였다. 마우스로 누르는 자리만 되돌린다 (키보드·낭독기는 질문 단추를 쓴다). */}
+          <span
+            aria-hidden
+            title={open ? t("common.collapse") : t("stage.showQuestion")}
+            onClick={() => setOpen((v) => !v)}
+            className="min-w-0 flex-1 self-stretch"
+          />
+        </div>
         {review && sourceText && (
           <p className="mt-0.5 flex min-w-0 items-center gap-2 text-[13px] leading-5 text-fg-3">
             <span className="shrink-0">{t("review.sourceLabel")}</span>
@@ -664,7 +675,18 @@ function RoundHeader({ race, now, visible }: { race: Race; now: number; visible:
             className="mt-2"
           />
         )}
-        {total > 1 && <RoundTools race={race} visible={visible} />}
+        {(total > 1 || testable) && (
+          // 견주는 도구와 테스트는 사이를 띄워 가른다 — 선을 긋지 않아, 좁아서 줄이 넘어가도 끝에 남는 것이 없다.
+          <div className="mt-1.5 -ml-2 flex flex-wrap items-center gap-x-6 gap-y-0.5">
+            {total > 1 && (
+              <div className="flex min-w-0 flex-wrap items-center gap-x-1 gap-y-0.5">
+                <RoundTools race={race} visible={visible} />
+              </div>
+            )}
+            {/* 에이전트 작업 폴더에서 실행한 답이 있으면 그 폴더마다 테스트를 돌려 견준다. */}
+            <RoundTests roundId={round.id} />
+          </div>
+        )}
       </div>
       {total > 1 && <FinishBars race={race} now={now} />}
       <div className="shrink-0 text-right text-xs leading-[18px] tabular-nums">

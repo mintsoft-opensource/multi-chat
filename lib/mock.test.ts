@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { serializeChat } from "./chats";
 import {
   mockWorkspaceCapture,
@@ -103,5 +103,56 @@ describe("데모 작업 폴더 분리 — 흉내 낸 차이가 스스로 맞는�
       close();
       expect({ path: file.path, added, removed }).toEqual({ path: file.path, added: file.added, removed: file.removed });
     }
+  });
+});
+
+describe("데모 0.0.4 — 테스트 실행·연결·로그인 확인", () => {
+  it("테스트는 몇 줄을 흘린 뒤 끝나고(코덱스 사본은 실패), 중지하면 '중지됨'으로 끝난다", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("window", globalThis);
+    try {
+      const { mockCancel, mockWorkspaceTest } = await import("./mock");
+      const seen: { event: string; data: Record<string, unknown> }[] = [];
+      await mockWorkspaceTest({ runId: "t1", source: "C:\\demo", root: "C:\\demo\\.multi-chat\\c\\claude", command: "npm test" }, (e) =>
+        seen.push(e as never),
+      );
+      await vi.runAllTimersAsync();
+      expect(seen[0]).toMatchObject({ event: "started", data: { command: "npm test" } });
+      expect(seen.filter((e) => e.event === "stdout").length).toBeGreaterThan(2);
+      expect(seen.at(-1)).toEqual({ event: "exit", data: { code: 0, cancelled: false } });
+
+      seen.length = 0;
+      await mockWorkspaceTest({ runId: "t2", source: "C:\\demo", root: "C:\\demo\\.multi-chat\\c\\codex", command: "npm test" }, (e) =>
+        seen.push(e as never),
+      );
+      await vi.runAllTimersAsync();
+      expect(seen.at(-1)).toEqual({ event: "exit", data: { code: 1, cancelled: false } });
+
+      seen.length = 0;
+      await mockWorkspaceTest({ runId: "t3", source: "C:\\demo", root: "C:\\demo\\x", command: "npm test" }, (e) => seen.push(e as never));
+      expect(await mockCancel("t3")).toBe(true);
+      expect(seen.at(-1)).toEqual({ event: "exit", data: { code: null, cancelled: true } });
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("연결은 넘긴 폴더를 연결한 것으로 치고, 로그인 확인은 에이전트마다 실제 출력 모양으로 답한다", async () => {
+    const { mockAgentAuthStatus, mockWorkspaceLink, mockWorkspaceSettle } = await import("./mock");
+    const { PRESETS } = await import("./agents");
+    expect(await mockWorkspaceLink("C:\\demo", "C:\\demo\\wt", ["node_modules"])).toEqual({ linked: ["node_modules"] });
+    // 데모의 테스트는 폴더에 아무것도 남기지 않는다 — 정리할 것이 없다
+    expect(await mockWorkspaceSettle("C:\\demo\\wt")).toBeNull();
+    const loggedIn = async (id: string) => {
+      const def = PRESETS.find((p) => p.id === id)!;
+      const r = await mockAgentAuthStatus(def.program);
+      return r && def.authCheck!.loggedIn(r.code, r.stdout);
+    };
+    expect(await loggedIn("claude")).toBe(true);
+    expect(await loggedIn("codex")).toBe(true);
+    // 화면에서 '로그인 필요' 배지를 볼 수 있게 데모의 Qwen 은 로그인하지 않은 것으로 친다
+    expect(await loggedIn("qwen")).toBe(false);
+    expect(await mockAgentAuthStatus("gemini")).toBeNull();
   });
 });

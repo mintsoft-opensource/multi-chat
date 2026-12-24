@@ -15,8 +15,10 @@ import {
   type AgentDef,
   type CustomAgent,
 } from "./agents";
+import { classifyFailure, type AgentAlert } from "./agentAlerts";
 import { MAX_ATTACHMENTS, attachmentsPreamble, imagePaths } from "./attachments";
 import {
+  agentAuthStatus,
   attachFiles,
   attachmentsDir,
   attachmentsSweep,
@@ -46,6 +48,7 @@ import {
   workspaceSync,
 } from "./bridge";
 import {
+  appliedPaths,
   chatTitle,
   clipPrompt,
   emptySession,
@@ -70,10 +73,12 @@ import {
 import { notifyTurnEnd } from "./notify";
 import { createParser, stripAnsi, type ParsedEvent } from "./parsers";
 import {
+  cleanLinkDirs,
   dirsPreamble,
   findProject,
   makeProject,
   mergeDirs,
+  projectLinkDirs,
   samePath,
   splitDirsForFlag,
   type Project,
@@ -88,9 +93,22 @@ import {
   synthesisBudget,
   synthesisLabel,
 } from "./synthesis";
-import { safeSlice } from "./text";
 import {
+  chatTesting,
+  copyHead,
+  runTestRound,
+  stopAllTests,
+  stopChatTests,
+  stopTestRound,
+  takeTestLeftovers,
+  testRunning,
+  testWaits,
+} from "./testRuns";
+import { newId, safeSlice } from "./text";
+import {
+  APP_NOTICE,
   WORKSPACE_SKIP_LIMIT,
+  untag,
   type AgentStatus,
   type Attachment,
   type FileChange,
@@ -102,6 +120,8 @@ import {
 } from "./tools";
 
 export type { Attachment, FileChange, WorkspaceDiff } from "./tools";
+export type { AgentAlert } from "./agentAlerts";
+export { appliedPaths } from "./chats";
 
 export type TurnStatus = "running" | "done" | "error" | "cancelled";
 
@@ -154,6 +174,34 @@ export interface Turn {
   workspace?: TurnWorkspace;
   /** 이 질문에 함께 보낸 첨부 (전송창에서 보낸 동시 질문만). */
   attachments?: Attachment[];
+  /** 이 턴의 에이전트 작업 폴더에서 돌린 테스트 (에이전트별 테스트 비교, runTests) — 가장 최근 것 하나. */
+  test?: TurnTest;
+}
+
+/**
+ * 에이전트 작업 폴더에서 프로젝트의 테스트 명령을 돌린 결과.
+ * - running: 도는 중 (그대로 저장된 채 앱이 닫혔으면 다시 열 때 cancelled 로 닫는다).
+ * - passed / failed: 종료 코드 0 / 그 밖. error: 시작하지 못함 (output 끝 줄에 이유). cancelled: 중지됨.
+ * - output: 표준 출력·오류를 섞은 끝 TEST_OUTPUT_KEEP 줄 (ANSI 색 코드는 뗀다).
+ * - head: 테스트한 사본의 커밋 — 그 뒤 같은 에이전트가 사본을 더 바꿨는지 알아볼 때.
+ */
+export interface TurnTest {
+  command: string;
+  status: "running" | "passed" | "failed" | "error" | "cancelled";
+  exitCode?: number | null;
+  output: string[];
+  startedAt: number;
+  endedAt?: number;
+  head?: string;
+}
+
+/** 자주 쓰는 질문 (모든 프로젝트 공통). 목록은 최근에 쓰거나 저장한 순서. */
+export interface SavedPrompt {
+  id: string;
+  text: string;
+  createdAt: number;
+  /** 마지막으로 전송창에 넣은 시각. */
+  usedAt?: number;
 }
 
 /**
@@ -171,7 +219,9 @@ export type FreshRecipe =
  * - pending: 턴이 끝나 바뀐 내용을 확인(capture)하는 중 — 끝나면 head·files 가 채워지거나 error 가 남는다.
  * - head 가 없으면 바뀐 내용을 확인하지 못한 것 (error 에 이유). files 가 [] 면 바뀐 파일이 없다.
  * - skipped: 너무 커서 기록(files)에서 빠진 새 파일 — worktree 에만 남고 적용되지 않는다. 없으면 필드도 없다.
- * - appliedAt: 원래 작업 폴더에 적용한 시각.
+ * - appliedAt: 원래 작업 폴더에 마지막으로 적용한 시각.
+ * - applied: 원래 작업 폴더에 적용한 파일 (FileChange.path, files 순서). 고른 파일만 적용할 수 있어 일부일 수 있다.
+ *   예전 기록은 appliedAt 만 있다 — 파일에서 읽을 때 전부로 채운다 (appliedPaths 도 같은 규칙).
  */
 export interface TurnWorkspace {
   /** 원래 작업 폴더 (적용할 곳). */
@@ -186,6 +236,7 @@ export interface TurnWorkspace {
   pending?: boolean;
   error?: string;
   appliedAt?: number;
+  applied?: string[];
 }
 
 export interface Conversation {
@@ -325,6 +376,16 @@ interface AppState {
    * 보내면(broadcast 가 true) 비워지고, 빼면(removeAttachment) 사본 파일도 지운다.
    */
   attachments: Attachment[];
+  /**
+   * 에이전트별 상태 알림 (에이전트 id → 알림, 앱 설정과 함께 저장된다). 턴이 사용 한도·로그인 문제로 실패하면
+   * 남기고, 그 에이전트의 다음 턴이 성공하면 지운다. 로그인 확인(checkLogins)도 auth 알림을 남기거나 지운다.
+   * limit 의 until 이 지나면 화면이 숨긴다 (alertVisible) — 지우지는 않는다.
+   */
+  agentAlerts: Record<string, AgentAlert>;
+  /** 자주 쓰는 질문 (모든 프로젝트 공통, 최대 SAVED_PROMPTS_MAX 개, 최근에 쓰거나 저장한 순). */
+  savedPrompts: SavedPrompt[];
+  /** 테스트가 도는 질문(라운드 id) — 어느 대화에서든 (runTests 가 끝날 때까지, 저장하지 않는다). roundTesting 으로 본다. */
+  testing: string[];
   setPanelDraft: (id: string, v: string) => void;
 
   detect: () => Promise<void>;
@@ -348,6 +409,12 @@ interface AppState {
    * 켜면 다음 질문부터 에이전트마다 자기 git worktree 에서 실행한다 (git 저장소가 아니면 공유 폴더에서, 턴에 경고).
    */
   setIsolation: (projectId: string, on: boolean) => void;
+  /**
+   * 프로젝트의 테스트 설정을 바꾼다. 넘긴 칸만 바꾼다.
+   * testCommand: 앞뒤 공백을 떼고, 비면 지운다 (테스트 단추가 설정을 연다).
+   * linkDirs: 연결할 설치 폴더 — cleanLinkDirs 로 정리해 담는다 ([] = 아무것도 연결하지 않음).
+   */
+  setProjectTesting: (projectId: string, patch: { testCommand?: string; linkDirs?: string[] }) => void;
   /** 지금 프로젝트에서 빈 새 대화를 연다. */
   newChat: () => void;
   /** 저장된 대화를 연다 (다른 프로젝트의 대화면 프로젝트도 바뀐다). */
@@ -399,10 +466,44 @@ interface AppState {
    * 바뀐 파일이 없으면 빈 글.
    */
   loadWorkspaceDiff: (agentId: string, turnId: string) => Promise<WorkspaceDiff>;
-  /** 그 턴의 변경을 원래 작업 폴더에 적용한다 (열린 대화의 턴). 결과는 알림으로도 알린다. 적용했으면 true. */
-  applyWorkspace: (agentId: string, turnId: string) => Promise<boolean>;
-  /** 열린 대화의 에이전트 worktree 를 모두 지금 작업 폴더 상태로 맞춘다 (응답 중이면 알리고 하지 않는다). */
+  /**
+   * 그 턴의 변경을 원래 작업 폴더에 적용한다 (열린 대화의 턴). 결과는 알림으로도 알린다. 적용했으면 true.
+   * paths: 적용할 파일 (FileChange.path). 없으면 아직 적용하지 않은 파일 전부. 그 턴의 바뀐 파일이 아닌 경로는 뺀다.
+   * 이미 적용한 파일은 다시 적용하지 않는다 — 적용한 파일은 workspace.applied 에 쌓인다.
+   */
+  applyWorkspace: (agentId: string, turnId: string, paths?: string[]) => Promise<boolean>;
+  /** 열린 대화의 에이전트 worktree 를 모두 지금 작업 폴더 상태로 맞춘다 (응답 중·테스트 중이면 알리고 하지 않는다). */
   syncWorkspaces: () => Promise<void>;
+  /**
+   * 에이전트별 테스트 비교: 열린 대화의 roundId 질문에서 에이전트 작업 폴더로 실행한 답마다(testTargets) 그 사본에서
+   * 프로젝트의 테스트 명령을 차례로 돌린다 (동시에 돌리지 않는다). 각 사본에 설치 폴더를 먼저 연결한다. 결과는 그
+   * 에이전트의 그 질문 턴(test)에 담고 대화 파일에 저장한다. 테스트가 다 끝나면 돌아온다.
+   * 테스트 명령이 없으면 아무것도 하지 않고 false (화면이 프로젝트 설정을 연다). 그 밖에는 true — 돌릴 수 없으면
+   * (응답 중·이미 테스트 중·사본이 없음) 알림으로 알린다.
+   */
+  runTests: (roundId: string) => Promise<boolean>;
+  /** 그 질문의 테스트를 멈춘다 — 지금 테스트는 '중지됨'으로 남고 남은 에이전트는 돌리지 않는다. */
+  stopTests: (roundId: string) => void;
+  /** 그 에이전트의 상태 알림을 지운다 (사용자가 닫음). */
+  dismissAlert: (agentId: string) => void;
+  /**
+   * 설치된 에이전트 중 로그인 확인 명령이 있는 것(AgentDef.authCheck)의 로그인 상태를 확인한다 — 앱을 켤 때 한 번
+   * (감지가 끝난 뒤). 로그인돼 있지 않으면 auth 알림을 남기고(그 에이전트의 API 키를 저장해 뒀거나 시스템에 있으면
+   * 남기지 않는다), 로그인돼 있으면 auth 알림을 지운다. 확인하지 못했으면(결과 없음·모름) 그대로 둔다.
+   */
+  checkLogins: () => Promise<void>;
+  /**
+   * 자주 쓰는 질문에 저장한다 (앞뒤 공백을 뗀다, 빈 글은 무시). 같은 글이 이미 있으면 하나로 합쳐 맨 앞으로 올린다.
+   * 넘치면 가장 오래 쓰지 않은 것부터 뺀다.
+   */
+  savePrompt: (text: string) => void;
+  deleteSavedPrompt: (id: string) => void;
+  /**
+   * 저장한 질문을 쓴다 — 쓴 시각을 남겨 맨 앞으로 올리고 그 글을 돌려준다 (없으면 null). 화면이 전송창에 넣는다.
+   * (훅이 아니다 — 컴포넌트에서 `const useX = ...` 로 꺼내 쓰지 말 것: 훅 규칙 린트가 오해한다.)
+   */
+  useSavedPrompt: (id: string) => string | null;
+
   /** 파일들을 전송창 첨부로 넣는다 (앱의 첨부 폴더로 복사). 넘치는 것·실패한 것은 알린다. */
   attachPaths: (paths: string[]) => Promise<void>;
   /** 붙여 넣은 이미지를 첨부로 넣는다. ext: 확장자 (점 없이, 예: png). */
@@ -437,11 +538,6 @@ interface AppState {
   dismissToast: (id: string) => void;
 }
 
-const newId = () =>
-  typeof crypto !== "undefined" && "randomUUID" in crypto
-    ? crypto.randomUUID()
-    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
-
 const anyRunning = (s: Pick<AppState, "conversations">) => Object.values(s.conversations).some((c) => isBusy(c));
 type SetState = (fn: (s: AppState) => Partial<AppState>) => void;
 const toast = (set: SetState, text: string, tone: Toast["tone"]) =>
@@ -475,9 +571,6 @@ function changedOnlyStorage<S extends object>(): PersistStorage<S> | undefined {
   };
 }
 
-/** 백엔드가 보내는 앱 알림 줄 머리 (runner.rs 와 같음). */
-const APP_NOTICE = "[multi-chat] ";
-
 /** 프로세스 시작 전에 들어온 중지 요청 (턴 id). */
 const cancelRequested = new Set<string>();
 /** 프로세스를 띄우기 전 기다리는 중인 턴 id → 그 기다림을 끝내는 함수 — 중지를 누르면 바로 끝낸다 (ask 의 run). */
@@ -505,8 +598,6 @@ export const INSTALL_BUSY = "[install-busy]";
 export const RESTORE_POLL_MS = 3000;
 
 // ── 작업 폴더 분리 ─────────────────────────────────────────
-/** 백엔드 오류 글의 머리 표식 ([not-git] 등)과 그 앞의 "Error: " 를 뗀다 — 화면에는 설명만 보인다. */
-const untag = (msg: string) => msg.replace(/^(?:Error:\s*)?\[[a-z-]+\]\s*/i, "");
 /**
  * 적용 중인 턴 id → 그 턴의 대화 id 와 적용 작업. 단추를 연달아 눌러 같은 변경을 두 번 적용하지 않게 하고, 적용하는
  * 동안 다른 대화로 옮겨도 그 대화의 메모리 사본을 비우지 않는다 (적용 시각을 담을 곳). 대화를 지울 때도 기다린다.
@@ -520,15 +611,48 @@ const applying = new Map<string, { chatId: string; job: Promise<unknown> }>();
 const captures = new Map<string, Promise<void>>();
 const syncs = new Map<string, Promise<unknown>>();
 
-/** 그 대화들의 진행 중인 worktree 작업(바뀐 내용 확인·다시 맞추기·적용)이 모두 끝날 때까지. 실패해도 끝난 것으로 본다. */
-function workspaceIdle(chatIds: string[]): Promise<unknown> {
+/**
+ * 그 대화들의 진행 중인 worktree 작업(바뀐 내용 확인·다시 맞추기·적용·테스트)이 모두 끝날 때까지. 실패해도 끝난 것으로
+ * 본다. agentId 를 주면 테스트는 그 에이전트 사본의 것만 기다린다 (그 에이전트의 다음 질문 — 다른 사본의 테스트와는
+ * 무관하다). 도는 테스트는 lib/testRuns.ts 가 갖고 있다 — 테스트하는 동안 그 대화의 메모리 사본은 비우지 않는다
+ * (persistChat).
+ */
+function workspaceIdle(chatIds: string[], agentId?: string): Promise<unknown> {
   const mine = (key: string) => chatIds.some((id) => key === id || key.startsWith(`${id}:`));
   const jobs = [
     ...[...captures, ...syncs].filter(([key]) => mine(key)).map(([, job]) => job),
     ...[...applying.values()].filter((a) => chatIds.includes(a.chatId)).map((a) => a.job),
+    ...testWaits(chatIds, agentId),
   ];
   return Promise.all(jobs.map((job) => job.catch(() => {})));
 }
+
+/**
+ * 끝난 턴으로 그 에이전트의 상태 알림을 고친다: 사용 한도·로그인 문제로 실패했으면 남기고(classifyFailure), 성공했으면
+ * 지운다. 중지했거나 다른 이유로 실패했으면 그대로 둔다.
+ */
+function noteTurnAlert(agentId: string, t: Turn) {
+  if (t.status === "done") {
+    useApp.setState((st) => (st.agentAlerts[agentId] ? { agentAlerts: omitKey(st.agentAlerts, agentId) } : {}));
+    return;
+  }
+  if (t.status !== "error") return;
+  const alert = classifyFailure(t.error ?? "", Date.now());
+  if (alert) useApp.setState((st) => ({ agentAlerts: { ...st.agentAlerts, [agentId]: alert } }));
+}
+
+const omitKey = <T>(rec: Record<string, T>, key: string): Record<string, T> => {
+  const next = { ...rec };
+  delete next[key];
+  return next;
+};
+
+/** 자주 쓰는 질문을 두는 최대 수. */
+export const SAVED_PROMPTS_MAX = 100;
+
+/** 최근에 쓰거나 저장한 순 (같으면 원래 순서). */
+const byRecent = (list: SavedPrompt[]) =>
+  [...list].sort((a, b) => (b.usedAt ?? b.createdAt) - (a.usedAt ?? a.createdAt));
 
 /**
  * 중지로 결과를 버린 worktree 준비에서 원래 폴더에서 옮기지 못한 큰 새 파일 (`대화id:에이전트id`). 그 사본은 남아
@@ -666,13 +790,14 @@ function persistChat(id: string): Promise<void> {
     }
     if (ok)
       useApp.setState((s) => {
-        // 열린 대화와 뒤에서 아직 답변을 받는(또는 바뀐 내용을 확인하거나 적용하는) 대화는 메모리에 둔다.
+        // 열린 대화와 뒤에서 아직 답변을 받는(또는 바뀐 내용을 확인하거나 적용하거나 테스트하는) 대화는 메모리에 둔다.
         if (
           s.activeChat === id ||
           !s.stash[id] ||
           chatBusy(s.stash[id]) ||
           workspacePending(s.stash[id]) ||
-          [...applying.values()].some((a) => a.chatId === id)
+          [...applying.values()].some((a) => a.chatId === id) ||
+          chatTesting(id)
         )
           return {};
         const stash = { ...s.stash };
@@ -685,7 +810,7 @@ function persistChat(id: string): Promise<void> {
 }
 
 /**
- * 대화 파일과 그 대화의 에이전트 worktree 를 지운다 — 진행 중인 바뀐 내용 확인·다시 맞추기와 저장이 끝난 뒤에
+ * 대화 파일과 그 대화의 에이전트 worktree 를 지운다 — 진행 중인 바뀐 내용 확인·다시 맞추기·테스트와 저장이 끝난 뒤에
  * 지워서 되살아나거나 지우는 도중의 worktree 를 건드리지 않게 한다.
  * 지울 id 는 먼저 휴지통(chatTrash, 저장됨)에 넣고 둘 다 지운 뒤에 뺀다. 그 사이 앱이 닫히거나 하나라도 실패하면
  * 알리고, 다음 실행 때 다시 지운다 (restoreChat).
@@ -693,6 +818,8 @@ function persistChat(id: string): Promise<void> {
 function removeChatFiles(ids: string[]) {
   if (!ids.length) return;
   useApp.setState((s) => ({ chatTrash: [...new Set([...s.chatTrash, ...ids])] }));
+  // 지울 사본에서 도는 테스트는 멈춘다 — 끝난 뒤에 지운다 (workspaceIdle 이 기다린다).
+  stopChatTests(ids);
   const warn = (key: MessageKey) => (err: unknown) => {
     useApp.setState((s) => ({
       toasts: [...s.toasts, { id: newId(), text: tr(key, { error: untag(String(err)) }), tone: "danger" as const }],
@@ -798,6 +925,19 @@ export const isBusy = (c: Conversation | undefined) => c?.turns.at(-1)?.status =
 export function findAgent(custom: CustomAgent[], id: string): AgentDef | undefined {
   return allAgents(custom).find((a) => a.id === id);
 }
+
+/**
+ * 그 질문(라운드)에서 테스트할 에이전트 — 에이전트 작업 폴더(사본)에서 실행한 답이 있는 에이전트 (라운드에 보낸 순서).
+ * 비면 runTests 가 테스트할 것이 없다고 알린다.
+ */
+export function testTargets(s: Pick<AppState, "rounds" | "conversations">, roundId: string): string[] {
+  const round = s.rounds.find((r) => r.id === roundId);
+  if (!round) return [];
+  return round.agentIds.filter((id) => !!roundTurn(s.conversations[id], roundId)?.workspace?.root);
+}
+
+/** 그 질문의 테스트가 도는지 (runTests 를 부른 뒤 다 끝날 때까지). */
+export const roundTesting = (s: Pick<AppState, "testing">, roundId: string) => s.testing.includes(roundId);
 
 export function isEnabled(s: Pick<AppState, "settings" | "statuses">, def: AgentDef): boolean {
   const pref = s.settings.agents[def.id]?.enabled;
@@ -1352,6 +1492,9 @@ export const useApp = create<AppState>()(
         panelDrafts: {},
         updating: false,
         attachments: [],
+        agentAlerts: {},
+        savedPrompts: [],
+        testing: [],
         setPanelDraft: (id, v) => set((s) => ({ panelDrafts: { ...s.panelDrafts, [id]: v } })),
 
         setDraft: (draft) => set({ draft }),
@@ -1559,6 +1702,24 @@ export const useApp = create<AppState>()(
           }
           set((st) => ({ projects: st.projects.map((x) => (x.id === id ? { ...x, isolate: on } : x)) }));
         },
+
+        setProjectTesting: (id, patch) =>
+          set((st) => {
+            if (!st.projects.some((p) => p.id === id)) return {};
+            return {
+              projects: st.projects.map((p) => {
+                if (p.id !== id) return p;
+                const next: Project = { ...p };
+                if (patch.testCommand !== undefined) {
+                  const command = patch.testCommand.trim();
+                  if (command) next.testCommand = command;
+                  else delete next.testCommand;
+                }
+                if (patch.linkDirs !== undefined) next.linkDirs = cleanLinkDirs(patch.linkDirs);
+                return next;
+              }),
+            };
+          }),
 
         newChat: () => {
           const s = get();
@@ -1871,13 +2032,16 @@ export const useApp = create<AppState>()(
             save();
           };
           /**
-           * 턴이 어떤 길로든 끝났을 때: 완료 알림을 따지고, 바뀐 내용을 확인한다. 확인은 captures 에 올려 두어 같은
+           * 턴이 어떤 길로든 끝났을 때: 완료 알림·상태 알림을 따지고, 바뀐 내용을 확인한다. 확인은 captures 에 올려 두어 같은
            * worktree 의 다음 준비·다시 맞추기·지우기가 끝나기를 기다리게 한다.
            */
-          const ended = () => {
+          const ended = (fromProcess = false) => {
             const st = get();
             const session = !chatId || chatId === st.activeChat ? st : st.stash[chatId];
             const done = session && convOf(session.conversations, agentId).turns.find((t) => t.id === turn.id);
+            // 상태 알림은 CLI 가 실제로 돌고 끝난 턴으로만 고친다 — 띄우기 전에 앱이 낸 오류(사본 준비 실패 등)는 CLI 의
+            // 로그인·한도와 무관하다.
+            if (done && fromProcess) noteTurnAlert(agentId, done);
             if (session && done)
               void notifyTurnEnd({
                 enabled: st.settings.notify !== false,
@@ -1949,7 +2113,7 @@ export const useApp = create<AppState>()(
                   return conversations;
                 });
                 save();
-                ended();
+                ended(true);
                 break;
             }
           };
@@ -1995,10 +2159,15 @@ export const useApp = create<AppState>()(
                 }
               } else if (isolate && chatId && s.cwd) {
                 const source = s.cwd;
-                // 앞 턴의 바뀐 내용 확인·이 대화의 다시 맞추기·적용이 끝난 뒤에 준비한다 — 이번 턴의 기준(base)이 그
-                // 결과 위에 서게.
-                if ((await untilStopped(workspaceIdle([chatId]))) === STOPPED || halted) return stopCancelled();
-                const preparing = workspacePrepare(source, chatId, agentId);
+                // 앞 턴의 바뀐 내용 확인·이 대화의 다시 맞추기·적용과 이 에이전트 사본의 테스트가 끝난 뒤에 준비한다 —
+                // 이번 턴의 기준(base)이 그 결과 위에 서고, 테스트하는 사본을 도중에 바꾸지 않게.
+                if ((await untilStopped(workspaceIdle([chatId], agentId))) === STOPPED || halted) return stopCancelled();
+                const preparing = workspacePrepare(
+                  source,
+                  chatId,
+                  agentId,
+                  projectLinkDirs(s.projects.find((p) => p.id === s.activeProject)),
+                );
                 const prepared = await untilStopped(settled(preparing));
                 if (prepared === STOPPED) {
                   // 결과는 버리지만 백엔드는 사본을 만들고 있다 — 끝날 때까지 기다리게 남긴다 (abandonPrepare).
@@ -2013,7 +2182,9 @@ export const useApp = create<AppState>()(
                   workspace = { source, root: info.root, base: info.head };
                   const ws = workspace;
                   patch((t) => ({ ...t, workspace: { ...ws, pending: true } }));
-                  if (info.carried) warn(tr("store.wsCarried"));
+                  // 기록하지 못한 변경이 테스트가 남긴 파일이면(테스트 뒤 정리가 실패) 그렇다고 알린다 — 앞 턴 탓이 아니다.
+                  const fromTest = takeTestLeftovers(info.root);
+                  if (info.carried) warn(tr(fromTest ? "store.wsTestCarried" : "store.wsCarried"));
                   // 중지로 버린 앞 준비가 새로 만든 사본을 이어 쓰면 백엔드는 옮기지 못한 파일을 다시 알리지 않는다 —
                   // 그때 남겨 둔 목록을 이번에 한 번 알린다.
                   const key = `${chatId}:${agentId}`;
@@ -2122,6 +2293,7 @@ export const useApp = create<AppState>()(
               if (!last.command) requestEarlyStop(last.id);
               void cancelRun(last.id);
             }
+          stopAllTests();
         },
 
         setBest: (roundId, agentId) => {
@@ -2273,7 +2445,7 @@ export const useApp = create<AppState>()(
           return workspaceDiff(ws.root, ws.base, ws.head);
         },
 
-        applyWorkspace: async (agentId, turnId) => {
+        applyWorkspace: async (agentId, turnId, paths) => {
           const s = get();
           const chatId = s.activeChat;
           const ws = convOf(s.conversations, agentId).turns.find((t) => t.id === turnId)?.workspace;
@@ -2282,19 +2454,28 @@ export const useApp = create<AppState>()(
             toast(set, tr("store.wsPending"), "danger");
             return false;
           }
-          // 같은 변경을 두 번 적용하면 이미 들어간 내용 위에 다시 덮어쓰거나 충돌한다.
-          if (ws.appliedAt) {
-            toast(set, tr("store.wsAlreadyApplied"), "danger");
-            return false;
-          }
           if (!ws.head || !ws.files?.length) {
             toast(set, tr("store.wsNothing"), "danger");
             return false;
           }
+          const changed = ws.files.map((f) => f.path);
+          // 같은 변경을 두 번 적용하면 이미 들어간 내용 위에 다시 덮어쓰거나 충돌한다 — 이미 적용한 파일은 다시 보내지 않는다.
+          // 이 턴의 바뀐 파일이 아닌 경로는 뺀다 (백엔드도 거절한다).
+          const done = new Set(appliedPaths(ws));
+          const wanted = paths === undefined ? changed : changed.filter((x) => paths.includes(x));
+          const todo = wanted.filter((x) => !done.has(x));
+          if (!todo.length) {
+            toast(set, tr(wanted.length ? "store.wsAlreadyApplied" : "store.wsNothing"), "danger");
+            return false;
+          }
           const name = findAgent(s.settings.custom, agentId)?.name ?? agentId;
-          // 적용하는 동안 다른 대화로 옮겨도 이 대화의 메모리 사본은 남는다 (persistChat) — 적용 시각을 그 사본에 담는다.
-          // 이 대화를 지우면 적용이 끝난 뒤에 worktree 를 지운다 (workspaceIdle).
-          const job = workspaceApply(ws.source, ws.root, ws.base, ws.head);
+          // 처음에 전부 적용하면 경로를 넘기지 않는다 (턴의 변경 전체). 적용하는 동안 다른 대화로 옮겨도 이 대화의 메모리
+          // 사본은 남는다 (persistChat) — 적용한 파일을 그 사본에 담는다. 이 대화를 지우면 적용이 끝난 뒤에 worktree 를
+          // 지운다 (workspaceIdle).
+          const whole = !done.size && todo.length === changed.length;
+          const job = whole
+            ? workspaceApply(ws.source, ws.root, ws.base, ws.head)
+            : workspaceApply(ws.source, ws.root, ws.base, ws.head, todo);
           applying.set(turnId, { chatId: chatId ?? "", job });
           try {
             await job;
@@ -2306,10 +2487,14 @@ export const useApp = create<AppState>()(
           }
           const appliedAt = Date.now();
           patchChat(chatId, (convs) =>
-            updateTurn(convs, agentId, turnId, (t) => (t.workspace ? { ...t, workspace: { ...t.workspace, appliedAt } } : t)),
+            updateTurn(convs, agentId, turnId, (t) => {
+              if (!t.workspace) return t;
+              const have = new Set([...appliedPaths(t.workspace), ...todo]);
+              return { ...t, workspace: { ...t.workspace, appliedAt, applied: changed.filter((x) => have.has(x)) } };
+            }),
           );
           if (chatId) void persistChat(chatId);
-          toast(set, tn("store.wsApplied", ws.files.length, { name }), "ok");
+          toast(set, tn("store.wsApplied", todo.length, { name }), "ok");
           return true;
         },
 
@@ -2326,11 +2511,20 @@ export const useApp = create<AppState>()(
             toast(set, tr("store.wsSyncBusy"), "danger");
             return;
           }
+          // 테스트하는 사본을 되돌리면 테스트 결과가 어느 상태의 것인지 알 수 없게 된다.
+          if (chatTesting(chatId)) {
+            toast(set, tr("store.wsSyncTesting"), "danger");
+            return;
+          }
           // 끝난 턴의 바뀐 내용 확인이 아직이면 기다린다 — 확인 전에 되돌리면 그 턴의 변경을 잃는다. 기다리는 사이
           // 새 질문이 시작됐으면 맞추지 않는다. 맞추는 동안 시작한 질문은 끝나기를 기다렸다가 준비한다 (ask).
           await workspaceIdle([chatId]);
           if (chatRunning(get(), chatId)) {
             toast(set, tr("store.wsSyncBusy"), "danger");
+            return;
+          }
+          if (chatTesting(chatId)) {
+            toast(set, tr("store.wsSyncTesting"), "danger");
             return;
           }
           const job = workspaceSync(s.cwd, chatId);
@@ -2348,6 +2542,159 @@ export const useApp = create<AppState>()(
           } finally {
             if (syncs.get(chatId) === job) syncs.delete(chatId);
           }
+        },
+
+        runTests: async (roundId) => {
+          const s = get();
+          const chatId = s.activeChat;
+          if (!chatId || !s.rounds.some((r) => r.id === roundId)) return true;
+          const targets = testTargets(s, roundId);
+          if (!targets.length) {
+            toast(set, tr("store.testsNone"), "info");
+            return true;
+          }
+          const project = s.projects.find((p) => p.id === s.activeProject);
+          const command = project?.testCommand?.trim();
+          if (!command) return false;
+          if (s.chatLoading) {
+            toast(set, tr("store.loading"), "danger");
+            return true;
+          }
+          // 곧 앱이 다시 시작된다 — 새 프로세스를 띄우지 않는다 (ask 와 같음).
+          if (s.updating) {
+            toast(set, tr("store.testsUpdating"), "danger");
+            return true;
+          }
+          // 그 질문에 아직 답하는 에이전트가 있으면(사본 없이 도는 것도) 기다린다. 테스트할 사본에서 뒤의 질문이 도는
+          // 중이어도 — 사본을 바꾸고 있어 테스트 결과가 어느 상태의 것인지 알 수 없다.
+          const round = s.rounds.find((r) => r.id === roundId)!;
+          if (
+            round.agentIds.some((id) => roundTurn(s.conversations[id], roundId)?.status === "running") ||
+            targets.some((id) => isBusy(convOf(s.conversations, id)))
+          ) {
+            toast(set, tr("store.testsBusy"), "danger");
+            return true;
+          }
+          if (testRunning(roundId)) {
+            toast(set, tr("store.testsRunning"), "danger");
+            return true;
+          }
+          // 앞 턴의 바뀐 내용 확인·다시 맞추기·적용·다른 테스트가 끝난 뒤에 돌린다. 자기를 기다리지 않게 등록하기 전에 모은다.
+          const idle = workspaceIdle([chatId]);
+          const running = runTestRound({
+            roundId,
+            chatId,
+            targets,
+            command,
+            linkDirs: projectLinkDirs(project),
+            idle,
+            hooks: {
+              target: (agentId) => {
+                const st = get();
+                const session = chatId === st.activeChat ? st : st.stash[chatId];
+                if (!session || !st.chats.some((c) => c.id === chatId)) return "gone"; // 그 사이 대화를 지웠다
+                const conv = convOf(session.conversations, agentId);
+                const turn = roundTurn(conv, roundId);
+                const ws = turn?.workspace;
+                if (!turn || !ws?.root) return null;
+                // 사본의 지금 상태 — 같은 에이전트가 뒤에 답을 더 냈으면 그 턴이 확인한 커밋, 그 뒤 테스트가 남긴 것을
+                // 기록했으면 그 커밋.
+                const head = copyHead(conv.turns, ws.root);
+                return { turnId: turn.id, source: ws.source, root: ws.root, ...(head ? { head } : {}) };
+              },
+              update: (agentId, turnId, fn) =>
+                patchChat(chatId, (convs) =>
+                  updateTurn(convs, agentId, turnId, (t) => {
+                    const next = fn(t.test);
+                    if (next === t.test) return t;
+                    const { test: _was, ...rest } = t;
+                    return next ? { ...rest, test: next } : rest;
+                  }),
+                ),
+              save: () => void persistChat(chatId),
+            },
+          });
+          set((st) => ({ testing: [...st.testing, roundId] }));
+          try {
+            await running;
+          } finally {
+            set((st) => ({ testing: st.testing.filter((x) => x !== roundId) }));
+            // 다 끝났다 — 다른 대화로 옮겼으면 이제 메모리 사본을 비울 수 있다.
+            void persistChat(chatId);
+          }
+          return true;
+        },
+
+        stopTests: (roundId) => stopTestRound(roundId),
+
+        dismissAlert: (agentId) =>
+          set((st) => (st.agentAlerts[agentId] ? { agentAlerts: omitKey(st.agentAlerts, agentId) } : {})),
+
+        checkLogins: async () => {
+          // API 키를 저장했거나 시스템에 있는지 알아야 '로그인 필요'를 잘못 띄우지 않는다. 키 상태를 읽지 못했으면 API 키를
+          // 쓸 수 있는 에이전트에는 붙이지 않는다 (로그인돼 있으면 지우기는 한다).
+          let secretsKnown = true;
+          await get()
+            .refreshSecrets()
+            .catch(() => {
+              secretsKnown = false;
+            });
+          const s = get();
+          const defs = allAgents(s.settings.custom).filter((d) => d.authCheck && s.statuses[d.id]?.installed);
+          await Promise.all(
+            defs.map(async (def) => {
+              const check = def.authCheck!;
+              const exePath = s.settings.agents[def.id]?.path?.trim() || null;
+              const result = await agentAuthStatus(def.program, exePath, check.args);
+              if (!result) return;
+              let loggedIn: boolean | null;
+              try {
+                loggedIn = check.loggedIn(result.code, result.stdout);
+              } catch {
+                loggedIn = null;
+              }
+              if (loggedIn === null) return;
+              if (loggedIn) {
+                set((st) =>
+                  st.agentAlerts[def.id]?.kind === "auth" ? { agentAlerts: omitKey(st.agentAlerts, def.id) } : {},
+                );
+                return;
+              }
+              const keys = (def.env ?? []).filter((e) => e.secret);
+              if (!secretsKnown && keys.length) return;
+              const secrets = get().secrets;
+              if (keys.some((e) => secrets[e.name]?.stored || secrets[e.name]?.system)) return;
+              set((st) => ({ agentAlerts: { ...st.agentAlerts, [def.id]: { kind: "auth", at: Date.now() } } }));
+            }),
+          );
+        },
+
+        savePrompt: (text) => {
+          const body = text.trim();
+          if (!body) return;
+          const now = Date.now();
+          const had = get().savedPrompts.some((x) => x.text === body);
+          set((st) => ({
+            savedPrompts: byRecent(
+              had
+                ? st.savedPrompts.map((x) => (x.text === body ? { ...x, usedAt: now } : x))
+                : [{ id: newId(), text: body, createdAt: now }, ...st.savedPrompts],
+            ).slice(0, SAVED_PROMPTS_MAX),
+          }));
+          toast(set, tr(had ? "store.promptExists" : "store.promptSaved"), had ? "info" : "ok");
+        },
+
+        deleteSavedPrompt: (id) =>
+          set((st) =>
+            st.savedPrompts.some((x) => x.id === id) ? { savedPrompts: st.savedPrompts.filter((x) => x.id !== id) } : {},
+          ),
+
+        useSavedPrompt: (id) => {
+          const found = get().savedPrompts.find((x) => x.id === id);
+          if (!found) return null;
+          const now = Date.now();
+          set((st) => ({ savedPrompts: byRecent(st.savedPrompts.map((x) => (x.id === id ? { ...x, usedAt: now } : x))) }));
+          return found.text;
         },
 
         attachPaths: async (paths) => {
@@ -2632,6 +2979,8 @@ export const useApp = create<AppState>()(
         chatTrash: s.chatTrash,
         // 전송창 첨부는 다시 켜도 남긴다 — 남기지 않으면 복사해 둔 사본이 아무도 모르게 첨부 폴더에 쌓인다.
         attachments: s.attachments,
+        agentAlerts: s.agentAlerts,
+        savedPrompts: s.savedPrompts,
       }),
     },
   ),

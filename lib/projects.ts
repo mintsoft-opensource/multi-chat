@@ -19,6 +19,58 @@ export interface Project {
    * 다시 해 보고, 성공하면(그 사이 git init 등) 지운다. 작업 폴더가 바뀌어도 지운다.
    */
   isolateUnavailable?: boolean;
+  /** 에이전트별 테스트 비교에 쓸 테스트 명령 (예: npm test). 없으면 테스트 단추가 이 칸을 연다. */
+  testCommand?: string;
+  /**
+   * 에이전트 작업 폴더에 원래 폴더의 것을 연결할 설치 폴더 (원래 폴더 기준 상대 경로 — 모노레포 하위 패키지면
+   * `../../node_modules` 처럼 저장소 안에서 위로). 없으면 DEFAULT_LINK_DIRS, 빈 목록이면 아무것도 연결하지 않는다.
+   * 사본을 준비할 때와 테스트 직전에 연결한다.
+   */
+  linkDirs?: string[];
+}
+
+/** 연결 폴더를 정하지 않은 프로젝트의 기본값. */
+export const DEFAULT_LINK_DIRS: readonly string[] = ["node_modules"];
+
+/** 그 프로젝트에서 연결할 설치 폴더. */
+export const projectLinkDirs = (p: Pick<Project, "linkDirs"> | undefined): string[] => [
+  ...(p?.linkDirs ?? DEFAULT_LINK_DIRS),
+];
+
+/**
+ * 연결 폴더 한 칸을 저장할 꼴로 — 쓸 수 없으면 null. 백엔드(src-tauri/src/workspace/links.rs 의 `joined`·`in_repo`)와 같은
+ * 규칙을 글자만으로 본다: 구분자는 / 로 잇고(\ 도 받는다) 앞의 ./ 와 빈 칸(//, 끝 /)은 뗀다. 절대 경로(/·\ 로 시작)·`:`(드라이브
+ * 문자·대체 데이터 스트림)·NUL·`.`·`...` 같은 점만 있는 이름(`..` 은 받는다)·끝이 점이나 공백인 이름(Windows 가 떼어 버린다)·
+ * `.git`(대소문자 무시)은 안 된다. `..` 은 모노레포 하위 패키지에서 저장소 맨 위로 끌어올린 node_modules 를 `../../node_modules`
+ * 로 잇게 받지만, 원래 폴더 자신이나 그 위 폴더로 끝나면(`..`·`a/..`·`../..`) 안 된다. 저장소 밖으로 나가는지는 원래 폴더의 자리를
+ * 아는 백엔드가 본다 (테스트 출력에 건너뛴 까닭을 적는다).
+ */
+function normLinkDir(dir: string): string | null {
+  const d = dir.trim().replace(/\\/g, "/");
+  if (!d || d.startsWith("/") || /[:\0]/.test(d)) return null;
+  const parts = d.replace(/^(?:\.\/)+/, "").split("/").filter(Boolean);
+  const bad = (p: string) => p !== ".." && (/^\.+$/.test(p) || /[. ]$/.test(p) || p.toLowerCase() === ".git");
+  if (parts.some(bad)) return null;
+  // `..` 을 글자 단위로 풀어 이름이 하나도 남지 않으면 원래 폴더 자신(`a/..`)이나 그 위(`..`·`../..`)다. `a/../b` 는 b,
+  // `../x` 는 위 폴더의 x 로 받는다.
+  let names = 0;
+  for (const p of parts) names = p === ".." ? Math.max(0, names - 1) : names + 1;
+  return names > 0 ? parts.join("/") : null;
+}
+
+/**
+ * 연결 폴더로 쓸 수 있는 꼴인지 — 저장할 때(cleanLinkDirs)와 같은 판정이다 (normLinkDir). 원래 폴더 기준 상대 경로만 받는다.
+ */
+export const validLinkDir = (dir: string): boolean => normLinkDir(dir) !== null;
+
+/** 연결 폴더 목록 정리: 저장할 꼴로 바꾸고(normLinkDir) 쓸 수 없는 경로·빈 칸·겹치는 것을 뺀다. */
+export function cleanLinkDirs(dirs: string[]): string[] {
+  const out: string[] = [];
+  for (const raw of dirs) {
+    const d = normLinkDir(raw);
+    if (d !== null && !out.includes(d)) out.push(d);
+  }
+  return out;
 }
 
 /** 비교용 정규화: 구분자 통일, 끝 구분자 제거(드라이브 루트 제외), Windows 는 대소문자 무시. */

@@ -8,9 +8,11 @@ import { useT, type MessageKey } from "@/lib/i18n";
 import { isFinished, roundTurn, type Race } from "@/lib/race";
 import { convOf, isBusy, useApp, type Turn } from "@/lib/store";
 import { fmtSec, useNow } from "@/lib/useNow";
+import { AgentAlertBadge, useAgentAlerts } from "./AgentAlertBadge";
 import { PromptBox } from "./PromptBox";
 import { TurnView } from "./TurnView";
 import { AgentTip, IconButton, agentVars, floatClass } from "./ui";
+import { PanelTest } from "./RoundTests";
 import { PanelChanges } from "./WorkspaceChanges";
 
 function StatusLabel({ status, elapsed }: { status?: string; elapsed: number }) {
@@ -107,14 +109,16 @@ export function AgentPanel({
   const busy = isBusy(conv);
   const now = useNow(busy);
   const last = conv.turns.at(-1);
+  const alert = useAgentAlerts()[def.id];
 
   // 바닥 근처에 있을 때만 새 출력에 따라 내려간다 (위로 스크롤해 읽는 중이면 그대로).
+  // 답변 아래에 테스트 결과가 붙을 때도 — 결과가 칸 아래로 잘려 보이지 않게.
   const scroller = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
   useEffect(() => {
     const el = scroller.current;
     if (el && pinned.current) el.scrollTop = el.scrollHeight;
-  }, [last?.text, last?.activities.length, last?.status, conv.turns.length]);
+  }, [last?.text, last?.activities.length, last?.status, last?.test?.status, last?.test?.startedAt, conv.turns.length]);
 
   // '좋은 답'은 여러 에이전트에게 물은 질문의 끝난 답변에만 표시한다 (다시 시도했으면 마지막 시도가 그 답).
   const bestOf = (t: Turn): "on" | "off" | undefined => {
@@ -146,6 +150,8 @@ export function AgentPanel({
       <header
         className={clsx(
           "relative flex h-11 shrink-0 items-center gap-2 border-b pr-2 pl-5 transition-colors duration-[120ms]",
+          // 가장 좁은 칸(열 배치의 360px)에서는 조각 사이를 조금 좁혀, 상태 배지·테스트 조각이 붙어도 이름이 잘리지 않게 한다.
+          "@max-[400px]/panel:gap-1.5",
           scrolled ? "border-line" : "border-transparent",
         )}
       >
@@ -201,9 +207,13 @@ export function AgentPanel({
             {t("common.best")}
           </button>
         )}
+        {/* 로그인 필요·한도 초과 — 알리기만 한다 (이 칸에 이어서 묻는 것도 그대로 된다). */}
+        {alert && <AgentAlertBadge def={def} alert={alert} compact />}
         <span className="ml-auto" />
         {/* 작업 폴더 분리로 실행했으면 마지막 답변에서 바뀐 파일 — 칸마다 같은 자리에 있어 나란히 견줄 수 있다. */}
         <PanelChanges turn={last} />
+        {/* 그 폴더에서 테스트를 돌렸으면 통과·실패 — 변경 조각 바로 옆이라 "얼마나 고쳤나, 통과했나"가 한 줄로 읽힌다. */}
+        <PanelTest turn={last} />
         <StatusLabel status={last?.status} elapsed={last ? (last.endedAt ?? now) - last.startedAt : 0} />
         {busy && (
           <button

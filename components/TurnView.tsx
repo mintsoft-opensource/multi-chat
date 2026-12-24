@@ -15,6 +15,7 @@ import {
   Star,
   TriangleAlert,
 } from "lucide-react";
+import { AUTH_RE } from "@/lib/agentAlerts";
 import type { AgentDef } from "@/lib/agents";
 import { formatNumber, relocalize, rich, tn, useT, type MessageKey } from "@/lib/i18n";
 import { ACTIVITY_KEYS } from "@/lib/parsers";
@@ -23,14 +24,15 @@ import { fmtSec } from "@/lib/useNow";
 import { SentAttachments } from "./Attachments";
 import { CopyButton, Markdown } from "./Markdown";
 import { ReviewIcon, RoundTag, turnLabel } from "./Round";
+import { agentTestPending, TurnTestResult } from "./RoundTests";
+import { SavePromptButton } from "./SavedPrompts";
 import { Button } from "./ui";
 import { TurnChanges } from "./WorkspaceChanges";
-
-const AUTH_RE = /auth|login|log in|oauth|api[ _-]?key|401|unauthori[sz]ed|credential/i;
 
 /**
  * 모두에게 보낸 질문: 위 질문 띠에 이미 크게 나오므로 칸 안에서는 한 줄. 누르면 펼친다.
  * 앞에 질문 번호(R3)를 적고, 함께 보낸 첨부는 접혀 있을 때 개수만, 펼치면 칩으로 보인다.
+ * 펼치면 끝에 "질문 저장"이 나온다 (자주 쓰는 질문에 담는다).
  */
 function BroadcastPrompt({ prompt, seq, attachments }: { prompt: string; seq?: number; attachments?: Attachment[] }) {
   const t = useT();
@@ -38,33 +40,36 @@ function BroadcastPrompt({ prompt, seq, attachments }: { prompt: string; seq?: n
   const attached = attachments?.length ?? 0;
   return (
     <div>
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        aria-expanded={open}
-        title={open ? t("common.collapse") : t("turn.expand")}
-        className="group flex w-full items-baseline gap-2.5 rounded text-left"
-      >
-        <span className="flex shrink-0 items-baseline gap-1.5 text-xs text-fg-3">
-          {seq != null && <RoundTag seq={seq} />}
-          {t("turn.toAll")}
-        </span>
-        <span
-          className={clsx(
-            "min-w-0 flex-1 text-[13.5px] leading-5 whitespace-pre-wrap text-fg-2 group-hover:text-fg",
-            !open && "line-clamp-1",
-          )}
+      <div className="flex items-start gap-1">
+        <button
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          aria-expanded={open}
+          title={open ? t("common.collapse") : t("turn.expand")}
+          className="group flex min-w-0 flex-1 items-baseline gap-2.5 rounded text-left"
         >
-          {prompt}
-        </span>
-        {attached > 0 && !open && (
-          <span className="flex shrink-0 items-center gap-1 self-center text-xs text-fg-3 tabular-nums">
-            <Paperclip aria-hidden className="size-3" />
-            <span aria-hidden>{attached}</span>
-            <span className="sr-only">{tn("attach.count", attached)}</span>
+          <span className="flex shrink-0 items-baseline gap-1.5 text-xs text-fg-3">
+            {seq != null && <RoundTag seq={seq} />}
+            {t("turn.toAll")}
           </span>
-        )}
-      </button>
+          <span
+            className={clsx(
+              "min-w-0 flex-1 text-[13.5px] leading-5 whitespace-pre-wrap text-fg-2 group-hover:text-fg",
+              !open && "line-clamp-1",
+            )}
+          >
+            {prompt}
+          </span>
+          {attached > 0 && !open && (
+            <span className="flex shrink-0 items-center gap-1 self-center text-xs text-fg-3 tabular-nums">
+              <Paperclip aria-hidden className="size-3" />
+              <span aria-hidden>{attached}</span>
+              <span className="sr-only">{tn("attach.count", attached)}</span>
+            </span>
+          )}
+        </button>
+        {open && <SavePromptButton text={prompt} className="-my-1 size-6 [&_svg]:size-3.5" />}
+      </div>
       {attached > 0 && open && <SentAttachments items={attachments!} className="mt-2" />}
     </div>
   );
@@ -266,6 +271,8 @@ export const TurnView = memo(function TurnView({
   const offset = acts.length - visibleActs.length;
   const hiddenActs = Math.max(0, acts.length - tail);
   const authError = AUTH_RE.test(turn.error ?? "");
+  // 아직 시작하지 못했고(명령이 뜨기 전) 이 에이전트의 작업 폴더에서 테스트가 돌고 있으면, 무엇을 기다리는지 밝힌다.
+  const waitingTests = useApp((s) => running && !turn.command && agentTestPending(s, turn.agentId));
 
   return (
     <article className={clsx("space-y-3", !first && "mt-6 border-t border-line pt-5")}>
@@ -317,7 +324,7 @@ export const TurnView = memo(function TurnView({
       ) : running ? (
         // 커서는 글 끝에 둔다 — 스트리밍 중인 답변의 커서와 같은 자리, 같은 모양.
         <p className="flex items-center gap-2 text-[13px] text-fg-3">
-          {acts.length ? t("turn.working") : t("turn.waiting")}
+          {acts.length ? t("turn.working") : waitingTests ? t("tests.turnWait") : t("turn.waiting")}
           <span className="tabular-nums">{fmtSec(elapsed)}</span>
           <span aria-hidden className="tip-live inline-block h-[15px] w-[7px] rounded-[1.5px] bg-(--agent)" />
         </p>
@@ -368,6 +375,8 @@ export const TurnView = memo(function TurnView({
 
       {/* 작업 폴더 분리로 실행한 답변이면 이 답변에서 바뀐 파일 — 답변을 읽고 바로 살펴보고 적용할 수 있게 답 바로 아래에. */}
       {turn.workspace && <TurnChanges turn={turn} def={def} />}
+      {/* 그 폴더에서 돌린 테스트 — 바뀐 파일 바로 아래에 두어 "무엇을 고쳤고, 통과하는가"가 이어서 읽힌다. */}
+      {turn.workspace && <TurnTestResult turn={turn} def={def} />}
 
       {turn.warnings.length > 0 && <Warnings warnings={turn.warnings} />}
 

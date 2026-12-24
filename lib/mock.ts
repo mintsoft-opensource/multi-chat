@@ -8,12 +8,15 @@ import { t } from "./i18n";
 import type {
   AgentStatus,
   Attachment,
+  AuthProbeResult,
   ProcessRequest,
   RunEvent,
   SecretStatus,
+  TestRequest,
   WorkspaceCapture,
   WorkspaceDiff,
   WorkspaceInfo,
+  WorkspaceLinks,
   WorkspaceSync,
 } from "./tools";
 
@@ -233,6 +236,58 @@ export async function mockWorkspaceDiff(_root: string, base: string, head: strin
     "Binary files /dev/null and b/docs/logo.png differ",
   ].join("\n");
   return { text, truncated: false };
+}
+
+/** 데모의 연결: 넘긴 설치 폴더를 모두 연결한 것으로 친다 (실제 폴더를 만들지 않는다). */
+export async function mockWorkspaceLink(_source: string, _root: string, linkDirs: string[]): Promise<WorkspaceLinks> {
+  return { linked: [...linkDirs] };
+}
+
+/** 데모의 테스트는 폴더에 아무것도 남기지 않는다 — 정리할 것이 없다. */
+export async function mockWorkspaceSettle(_root: string): Promise<string | null> {
+  return null;
+}
+
+/**
+ * 데모의 테스트 실행: 테스트 도구 같은 출력 몇 줄을 흘린 뒤 끝난다. Codex 사본만 실패(종료 코드 1)로 끝나 통과·실패를
+ * 화면에서 함께 볼 수 있다. 실행 id 로 mockCancel 하면 중지된다.
+ */
+export async function mockWorkspaceTest(req: TestRequest, emit: (e: RunEvent) => void): Promise<void> {
+  const fails = /[\\/]codex$/.test(req.root);
+  const lines = fails
+    ? [
+        `> ${req.command}`,
+        " ✓ src/app.test.ts (3 tests)",
+        " × src/feature/new-file.test.ts (2 tests | 1 failed)",
+        "   → expected 'demo' to be 'feature'",
+        " Test Files  1 failed | 1 passed (2)",
+        "      Tests  1 failed | 4 passed (5)",
+      ]
+    : [
+        `> ${req.command}`,
+        " ✓ src/app.test.ts (3 tests)",
+        " ✓ src/feature/new-file.test.ts (2 tests)",
+        " Test Files  2 passed (2)",
+        "      Tests  5 passed (5)",
+      ];
+  play(req.runId, req.command, lines, 260, emit, fails ? 1 : 0);
+}
+
+/**
+ * 데모의 로그인 상태 확인 — 각 CLI 가 실제로 내는 모양으로 답한다. Qwen 은 로그인하지 않은 것으로 쳐서 '로그인 필요'
+ * 표시를 데모에서도 볼 수 있게 한다. 확인 명령이 없는 CLI 는 null.
+ */
+export async function mockAgentAuthStatus(program: string): Promise<AuthProbeResult | null> {
+  switch (program) {
+    case "claude":
+      return { code: 0, stdout: '{\n  "loggedIn": true,\n  "authMethod": "claude.ai"\n}\n' };
+    case "codex":
+      return { code: 0, stdout: "" }; // "Logged in using ChatGPT" 는 stderr 로 나온다
+    case "qwen":
+      return { code: 0, stdout: "\n=== Authentication Status ===\n✗ No authentication method configured.\n" };
+    default:
+      return null;
+  }
 }
 
 export async function mockWorkspaceSync(_source: string, chatId: string): Promise<WorkspaceSync> {

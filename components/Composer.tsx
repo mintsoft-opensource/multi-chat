@@ -8,8 +8,11 @@ import { MAX_ATTACHMENTS } from "@/lib/attachments";
 import { pickFiles } from "@/lib/bridge";
 import { useT } from "@/lib/i18n";
 import { convOf, isBusy, useAgents, useApp, useEnabledAgents } from "@/lib/store";
+import { AgentAlertBadge, AlertIcon, alertLabel, useAgentAlerts } from "./AgentAlertBadge";
 import { AttachmentChip, pastedImageExt } from "./Attachments";
 import { PromptBox } from "./PromptBox";
+import { useTestingRound } from "./RoundTests";
+import { usePromptMenu } from "./SavedPrompts";
 import { AgentTip, IconButton } from "./ui";
 
 export const BROADCAST_INPUT_ID = "broadcast-input";
@@ -22,6 +25,7 @@ const chipOff = "text-fg-3 hover:bg-raised-2/70 hover:text-fg";
  * 받는 에이전트 고르기. "누구에게 보내는가"는 보내는 자리에서 정한다.
  * 이 줄에는 지금 바로 답할 수 있는(설치된) 에이전트만 둔다 — 켜고 끄는 것과 설치하는 것이 한 줄에 섞이지 않게.
  * 설치·추가는 끝의 "에이전트 추가" 하나로 들어가고(설정의 에이전트 목록), 설치가 돌고 있으면 그 자리가 진행 상태를 알린다.
+ * 로그인이 필요하거나 한도에 걸린 에이전트는 칩에 작은 그림이 붙는다 — 고르는 것은 그대로 된다 (자세한 글은 위의 상태 줄).
  */
 function Roster() {
   const t = useT();
@@ -30,6 +34,7 @@ function Roster() {
   const statuses = useApp((s) => s.statuses);
   const selected = useApp((s) => s.selected);
   const installs = useApp((s) => s.installs);
+  const alerts = useAgentAlerts();
   const { toggleAgent, openInstall, openSettings } = useApp.getState();
   const usable = agents.filter((a) => statuses[a.id]?.installed !== false);
   const installing = all.filter((a) => installs[a.id]?.status === "running");
@@ -61,18 +66,28 @@ function Roster() {
 
   const chips = usable.map((def) => {
     const on = selected.includes(def.id);
+    const alert = alerts[def.id];
     return (
       <button
         key={def.id}
         type="button"
         role="switch"
         aria-checked={on}
-        title={on ? t("composer.chipOn", { name: def.name }) : t("composer.chipOff", { name: def.name })}
+        title={
+          (on ? t("composer.chipOn", { name: def.name }) : t("composer.chipOff", { name: def.name })) +
+          (alert ? `\n${alertLabel(alert)}` : "")
+        }
         onClick={() => toggleAgent(def.id)}
         className={clsx(chip, on ? "bg-raised-2 font-medium text-fg hover:bg-line-2" : chipOff)}
       >
         <AgentTip color={def.color} hollow={!on} />
         {def.name}
+        {alert && (
+          <>
+            <AlertIcon kind={alert.kind} className={clsx("size-3 shrink-0", on ? "text-warn" : "text-warn/70")} />
+            <span className="sr-only">{alertLabel(alert)}</span>
+          </>
+        )}
       </button>
     );
   });
@@ -98,6 +113,7 @@ function Roster() {
  * 전송 버튼은 무채색 흰 막대다 — 누가 받는지는 바로 옆의 칩이 이미 말해 주므로 버튼에는 색을 싣지 않는다.
  * hero = 첫 질문 전 화면 가운데, dock = 답변 아래 받침.
  * 첨부(파일·이미지)는 전송 옆 클립 단추·붙여넣기·창에 끌어다 놓기로 넣고, 입력 글 바로 아래에 칩으로 쌓인다.
+ * 자주 쓰는 질문은 클립 옆 책갈피 단추로, 또는 빈 입력창에서 `/` 를 쳐서 연다 (usePromptMenu).
  */
 export function Composer({ visible, variant = "dock" }: { visible: AgentDef[]; variant?: "hero" | "dock" }) {
   const t = useT();
@@ -107,12 +123,19 @@ export function Composer({ visible, variant = "dock" }: { visible: AgentDef[]; v
   // 앱 업데이트를 받는 중이면 곧 앱이 다시 시작된다 — 새 질문은 받지 않고 그 이유를 전송창에 적는다.
   const updating = useApp((s) => s.updating);
   const attachments = useApp((s) => s.attachments);
+  // 받는 에이전트 가운데 로그인이 필요하거나 한도에 걸린 것 — 알리기만 하고 보내기는 막지 않는다.
+  const alerts = useAgentAlerts();
+  const alerted = visible.filter((a) => alerts[a.id]);
+  // 이 대화에서 테스트가 도는 질문 — 그동안 보낸 질문은 테스트가 끝나야 시작하므로, 기다림이 영문 모를 일이 되지 않게 적는다.
+  const testingRound = useTestingRound();
   const { broadcast, cancelAll, attachPaths, attachPasted, removeAttachment } = useApp.getState();
 
   const busyIds = visible.filter((a) => isBusy(convOf(conversations, a.id))).map((a) => a.id);
   const idle = visible.filter((a) => !busyIds.includes(a.id));
   const canSend = idle.length > 0 && !!draft.trim() && !updating;
   const hero = variant === "hero";
+  // 받침의 전송창은 화면 맨 아래라 목록이 위로, 가운데 전송창은 아래로 뜬다.
+  const prompts = usePromptMenu({ draft, setDraft, inputId: BROADCAST_INPUT_ID, placement: hero ? "below" : "above" });
   const full = attachments.length >= MAX_ATTACHMENTS;
 
   const attach = async () => {
@@ -151,6 +174,7 @@ export function Composer({ visible, variant = "dock" }: { visible: AgentDef[]; v
 
   const actions = (
     <div className="flex shrink-0 items-center gap-1.5">
+      {prompts.control}
       <IconButton
         label={full ? t("attach.full", { max: MAX_ATTACHMENTS }) : t("attach.buttonTitle")}
         aria-label={t("attach.button")}
@@ -204,7 +228,8 @@ export function Composer({ visible, variant = "dock" }: { visible: AgentDef[]; v
   const card = (
     <div
       className={clsx(
-        "rounded-xl bg-raised transition-shadow duration-[120ms]",
+        // relative: 자주 쓰는 질문 목록이 이 상자에 붙어 뜬다.
+        "relative rounded-xl bg-raised transition-shadow duration-[120ms]",
         hero
           ? "shadow-[inset_0_0_0_1px_var(--color-line-2),0_16px_40px_rgb(0_0_0/0.35)] focus-within:shadow-[inset_0_0_0_1px_var(--color-line-strong),0_16px_40px_rgb(0_0_0/0.35)]"
           : "shadow-[inset_0_0_0_1px_var(--color-line-2)] focus-within:shadow-[inset_0_0_0_1px_var(--color-line-strong)]",
@@ -214,9 +239,11 @@ export function Composer({ visible, variant = "dock" }: { visible: AgentDef[]; v
         <PromptBox
           id={BROADCAST_INPUT_ID}
           value={draft}
-          onChange={setDraft}
+          onChange={prompts.onChange}
           onSubmit={send}
           onPaste={onPaste}
+          onKey={prompts.onKey}
+          inputProps={prompts.inputProps}
           disabled={!idle.length || updating}
           maxHeight={240}
           ariaLabel={t("composer.ariaAsk")}
@@ -249,6 +276,35 @@ export function Composer({ visible, variant = "dock" }: { visible: AgentDef[]; v
           {t("composer.updating")}
         </p>
       )}
+
+      {/* 테스트가 도는 동안: 지금 보내면 누가 기다리는지(테스트가 남은 에이전트만)와 중지. 좁으면 글이 두 줄이 되므로 첫 줄에 맞춘다. */}
+      {testingRound && !updating && (
+        <p role="status" className="flex items-start gap-1.5 px-4 pt-2 text-xs leading-4 text-fg-2">
+          <LoaderCircle aria-hidden className="mt-px size-3.5 shrink-0 animate-spin text-fg-3" />
+          <span className="min-w-0 break-keep">{t("tests.composerWait", { n: testingRound.seq })}</span>
+          <button
+            type="button"
+            onClick={() => useApp.getState().stopTests(testingRound.id)}
+            className="-my-1 ml-1 inline-flex h-6 shrink-0 items-center gap-1.5 rounded px-1.5 font-medium text-fg hover:bg-raised-2"
+          >
+            <Square aria-hidden className="size-2.5 fill-current" />
+            {t("tests.stop")}
+          </button>
+        </p>
+      )}
+
+      {/* 받는 에이전트의 상태 — 보내기 전에 보이게 받는 에이전트 줄 바로 위에 둔다. 새로 생기면 읽어 준다. */}
+      <div aria-live="polite">
+        {alerted.length > 0 && (
+          <ul aria-label={t("alert.listAria")} className="flex flex-wrap items-center gap-1.5 px-4 pt-2.5">
+            {alerted.map((a) => (
+              <li key={a.id} className="flex max-w-full min-w-0">
+                <AgentAlertBadge def={a} alert={alerts[a.id]} withName />
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
 
       {hero ? (
         // 가운데 놓일 때: 받는 에이전트가 한 줄을 다 쓰고, 그 아래에 단축키 안내와 전송.

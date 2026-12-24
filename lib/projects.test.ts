@@ -1,6 +1,17 @@
 import { describe, expect, it } from "vitest";
 import { PRESETS, type BuildOpts } from "./agents";
-import { baseName, dirFlags, dirsPreamble, findProject, makeProject, mergeDirs, pathKey, samePath } from "./projects";
+import {
+  baseName,
+  cleanLinkDirs,
+  dirFlags,
+  dirsPreamble,
+  findProject,
+  makeProject,
+  mergeDirs,
+  pathKey,
+  samePath,
+  validLinkDir,
+} from "./projects";
 
 describe("경로 비교", () => {
   it("Windows: 대소문자·구분자·끝 구분자를 무시", () => {
@@ -18,6 +29,66 @@ describe("경로 비교", () => {
     expect(baseName("D:\\workspace\\multi-chat\\")).toBe("multi-chat");
     expect(baseName("/home/me/site")).toBe("site");
     expect(baseName("C:\\")).toBe("C:");
+  });
+});
+
+describe("연결 폴더", () => {
+  it("원래 폴더 기준 상대 경로 — 하위 패키지에서 저장소 맨 위로 끌어올린 node_modules 를 잇는 `..` 도 받는다", () => {
+    for (const ok of [
+      "node_modules",
+      "sub/node_modules",
+      "../../node_modules",
+      "..\\..\\node_modules",
+      "a/../b",
+      "../x",
+      "./node_modules",
+      "node_modules/",
+      "sub//node_modules",
+      ".cache",
+      "a..b",
+    ])
+      expect(validLinkDir(ok), ok).toBe(true);
+  });
+
+  it("백엔드가 거절하는 꼴은 치는 동안에도 안 된다 — 절대 경로·드라이브·UNC·`:`·점만 있는 이름·끝 점이나 공백·.git·원래 폴더 자신이나 그 위", () => {
+    for (const bad of [
+      "",
+      "  ",
+      "/node_modules",
+      "\\node_modules",
+      "C:/node_modules",
+      "c:node_modules",
+      "\\\\server\\share",
+      "a:b",
+      "node_modules:stream",
+      "a\0b",
+      ".",
+      "./",
+      "...",
+      "sub/./node_modules",
+      "node_modules.",
+      "sub /node_modules",
+      ".git",
+      ".GIT/hooks",
+      "sub/.git",
+      "..",
+      "../..",
+      "sub/..",
+      "x/../..",
+      "../x/..",
+    ])
+      expect(validLinkDir(bad), JSON.stringify(bad)).toBe(false);
+  });
+
+  it("치는 동안의 판정과 저장할 때의 판정이 같다 — 저장하면 빠지는 것만 칸 아래에 적힌다", () => {
+    for (const d of ["./", ".", "./node_modules", "sub/./x", "..", "a/../b", "node_modules/", "C:/x", "a:b"])
+      expect(cleanLinkDirs([d]).length > 0, d).toBe(validLinkDir(d));
+  });
+
+  it("정리하면 구분자를 / 로, 앞의 ./ 와 빈 칸을 떼고 겹치는 것을 뺀다 — `..` 경로도 남는다", () => {
+    expect(
+      cleanLinkDirs(["./node_modules/", "..\\..\\node_modules", "../../node_modules", "D:/x", "sub//dep/", "./", "."]),
+    ).toEqual(["node_modules", "../../node_modules", "sub/dep"]);
   });
 });
 

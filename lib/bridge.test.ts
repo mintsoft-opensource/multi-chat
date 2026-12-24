@@ -153,6 +153,70 @@ describe("작업 폴더 분리·첨부·알림 명령", () => {
     ]);
   });
 
+  it("0.0.4 명령: 고른 파일 적용·연결 폴더·테스트 실행·로그인 확인", async () => {
+    core.invoke.mockImplementation(async (cmd) => {
+      if (cmd === "workspace_link") return { linked: ["node_modules"], skipped: ["bad: ../x"] };
+      if (cmd === "workspace_settle") return "c0ffee";
+      if (cmd === "agent_auth_status") return { code: 0, stdout: "{}" };
+      return undefined;
+    });
+    await bridge.workspaceApply("D:\\api", "D:\\wt", "b", "h", ["a.ts", "src/new.ts"]);
+    await bridge.workspacePrepare("D:\\api", "c1", "claude", ["node_modules"]);
+    expect(await bridge.workspaceLink("D:\\api", "D:\\wt", ["node_modules"])).toEqual({
+      linked: ["node_modules"],
+      skipped: ["bad: ../x"],
+    });
+    const seen: unknown[] = [];
+    await bridge.workspaceTest({ runId: "r1", source: "D:\\api\\web", root: "D:\\wt", command: "npm test" }, (e) => seen.push(e));
+    expect(await bridge.agentAuthStatus("codex", null, ["login", "status"])).toEqual({ code: 0, stdout: "{}" });
+    const calls = core.invoke.mock.calls.filter(([cmd]) => cmd !== "set_locale");
+    expect(calls.slice(0, 3)).toEqual([
+      ["workspace_apply", { source: "D:\\api", root: "D:\\wt", base: "b", head: "h", paths: ["a.ts", "src/new.ts"] }, undefined],
+      ["workspace_prepare", { source: "D:\\api", chatId: "c1", agentId: "claude", linkDirs: ["node_modules"] }, undefined],
+      ["workspace_link", { source: "D:\\api", root: "D:\\wt", linkDirs: ["node_modules"] }, undefined],
+    ]);
+    const [name, args] = calls[3] as [string, { request: unknown; onEvent: { onmessage: (e: unknown) => void } }];
+    expect(name).toBe("workspace_test");
+    // 에이전트 실행(run_process)과 같은 화면 토큰을 붙인다 — 새로고침하면 cancel_stale_runs 가 남은 테스트를 멈춘다
+    const run = { runId: "a1", program: "claude", exePath: null, args: [], stdin: null, cwd: null, envKeys: [] };
+    await bridge.runProcess(run, () => {});
+    const owner = (core.invoke.mock.calls.find(([cmd]) => cmd === "run_process")![1] as { request: { owner: string } }).request.owner;
+    expect(owner).toMatch(/^page-/);
+    expect(args.request).toEqual({ runId: "r1", source: "D:\\api\\web", root: "D:\\wt", command: "npm test", owner });
+    // 테스트 출력은 설치 명령처럼 채널로 흘러온다
+    args.onEvent.onmessage({ event: "exit", data: { code: 0, cancelled: false } });
+    expect(seen).toEqual([{ event: "exit", data: { code: 0, cancelled: false } }]);
+    expect(calls[4]).toEqual([
+      "agent_auth_status",
+      { probe: { program: "codex", exePath: null, args: ["login", "status"] } },
+      undefined,
+    ]);
+    // 테스트 뒤의 정리 — 사본 루트만 넘기고 새 커밋(없으면 null)을 받는다
+    core.invoke.mockClear();
+    expect(await bridge.workspaceSettle("D:\\wt")).toBe("c0ffee");
+    expect(core.invoke.mock.calls.filter(([cmd]) => cmd !== "set_locale")).toEqual([
+      ["workspace_settle", { root: "D:\\wt" }, undefined],
+    ]);
+  });
+
+  it("고를 경로·연결 폴더를 넘기지 않으면 그 인자를 보내지 않는다 (예전처럼 전체·백엔드 기본)", async () => {
+    await bridge.workspaceApply("D:\\api", "D:\\wt", "b", "h");
+    await bridge.workspacePrepare("D:\\api", "c1", "claude");
+    const calls = core.invoke.mock.calls.filter(([cmd]) => cmd !== "set_locale");
+    expect(calls.map(([, a]) => Object.keys(a as object))).toEqual([
+      ["source", "root", "base", "head"],
+      ["source", "chatId", "agentId"],
+    ]);
+  });
+
+  it("로그인 확인이 실패·시간 초과면 null — 앱 켤 때 아무 표시도 하지 않게", async () => {
+    core.invoke.mockImplementation(async (cmd) => {
+      if (cmd === "agent_auth_status") throw new Error("timeout");
+      return undefined;
+    });
+    expect(await bridge.agentAuthStatus("claude", "C:\\bin\\claude.cmd", ["auth", "status"])).toBeNull();
+  });
+
   it("에이전트 작업 폴더가 있는 대화는 대화 id 를 넘겨 묻는다 — 물을 대화가 없으면 부르지 않는다", async () => {
     core.invoke.mockImplementation(async (cmd) => (cmd === "workspace_copies" ? ["c2"] : undefined));
     expect(await bridge.workspaceCopies(["c1", "c2"])).toEqual(["c2"]);

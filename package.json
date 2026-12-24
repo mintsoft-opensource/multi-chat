@@ -1,6 +1,6 @@
 {
   "name": "multi-chat",
-  "version": "0.0.3",
+  "version": "0.0.4",
   "private": true,
   "description": "Ask Claude Code, Codex, Gemini, and Qwen CLIs at the same time from one desktop app",
   "scripts": {

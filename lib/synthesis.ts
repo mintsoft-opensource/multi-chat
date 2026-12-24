@@ -1,6 +1,6 @@
 /**
- * "합쳐 정리하기" — 한 에이전트에게 같은 질문의 다른 답변들을 보내 비교·정리를 맡길 때 쓰는 프롬프트.
- * 화면에는 이 긴 글 대신 짧은 표시말(synthesisLabel)이 질문 자리에 보인다.
+ * "합쳐 정리하기"·"서로 검토시키기" — 한 에이전트에게 같은 질문의 다른 답변들을 보내 비교·정리나 검토를 맡길 때
+ * 쓰는 프롬프트. 화면에는 이 긴 글 대신 짧은 표시말(synthesisLabel·reviewLabel)이 질문 자리에 보인다.
  */
 import { formatNumber, t as tr } from "./i18n";
 import { safeSlice } from "./text";
@@ -45,7 +45,8 @@ export function answerBudgets(lengths: number[], perMax = SYNTH_ANSWER_MAX, tota
 /** 꺾쇠 태그 안에 넣는 이름 — 따옴표·꺾쇠가 태그를 깨지 않게. */
 const attr = (name: string) => name.replace(/["<>]/g, "'");
 
-export function buildSynthesisPrompt(input: {
+/** 합쳐 정리하기·서로 검토 프롬프트가 같이 받는 입력. */
+export interface AnswersPromptInput {
   question: string;
   /** 다른 에이전트들의 끝난 답변 (보낼 순서대로). */
   answers: SynthesisSource[];
@@ -59,15 +60,26 @@ export function buildSynthesisPrompt(input: {
   answerMax?: number;
   totalMax?: number;
   questionMax?: number;
-}): string {
-  const { question, own, includeOwn } = input;
-  const answers = own ? [own, ...input.answers] : input.answers;
+}
+
+/** 질문 블록과 (자기 답변이 있으면 맨 앞에 둔) 답변 블록들 — 답변은 몫 나누기로 자른다. */
+function questionAndAnswers(input: AnswersPromptInput): string[] {
+  const answers = input.own ? [input.own, ...input.answers] : input.answers;
   const budgets = answerBudgets(
     answers.map((a) => a.text.trim().length),
     input.answerMax,
     input.totalMax,
   );
   const blocks = answers.map((a, i) => `<answer agent="${attr(a.name)}">\n${clipText(a.text, budgets[i])}\n</answer>`);
+  return [
+    `<question>\n${clipText(input.question, input.questionMax ?? SYNTH_QUESTION_MAX)}\n</question>`,
+    "",
+    blocks.join("\n\n"),
+  ];
+}
+
+export function buildSynthesisPrompt(input: AnswersPromptInput): string {
+  const { own, includeOwn } = input;
   return [
     own ? tr("synth.whoOwnBelow", { name: own.name }) : tr(includeOwn ? "synth.whoOwn" : "synth.whoAll"),
     "",
@@ -78,10 +90,51 @@ export function buildSynthesisPrompt(input: {
     "",
     tr("synth.rules"),
     "",
-    `<question>\n${clipText(question, input.questionMax ?? SYNTH_QUESTION_MAX)}\n</question>`,
-    "",
-    blocks.join("\n\n"),
+    ...questionAndAnswers(input),
   ].join("\n");
+}
+
+/**
+ * "서로 검토시키기" — 한 에이전트에게 같은 질문의 다른 에이전트 답변을 보여 주고, 그 답변들의 틀린 곳·빠진 곳을
+ * 짚게 한 뒤 자기 답변과 견줘 고친 최종 답변을 쓰게 한다. 자기 답변이 없는 에이전트는 답변들끼리 견주게 한다.
+ * 자기 답변을 어떻게 전하는지(세션·직접 첨부)는 합쳐 정리하기와 같다 (includeOwn / own).
+ */
+export function buildReviewPrompt(input: AnswersPromptInput): string {
+  const { own } = input;
+  const hasOwn = !!own || !!input.includeOwn;
+  return [
+    own ? tr("review.whoOwnBelow", { name: own.name }) : tr(hasOwn ? "review.whoOwn" : "review.whoNone"),
+    "",
+    tr("synth.todo"),
+    tr("review.step1"),
+    tr(hasOwn ? "review.step2" : "review.step2None"),
+    tr(hasOwn ? "review.step3" : "review.step3None"),
+    "",
+    tr("synth.rules"),
+    "",
+    ...questionAndAnswers(input),
+  ].join("\n");
+}
+
+/**
+ * 길이 제한(limit, measure 의 단위) 안에 들도록 프롬프트를 만든다. build(room) 은 room 몫으로 나눠 만든 프롬프트.
+ * 몫은 글자 수로 나누므로 명령줄 이스케이프로 길어지는 글자(따옴표·%)나 여러 바이트 글자가 많아 넘치면,
+ * 넘친 만큼 몫을 줄여 다시 만든다 (최대 8번). 그래도 넘치면 그대로 돌려준다 — 보낼 때(ask) 길이 초과로 알린다.
+ */
+export function fitPrompt(
+  build: (room: number | null) => string,
+  limit: number | null,
+  measure: (text: string) => number,
+): string {
+  let prompt = build(limit);
+  if (limit === null) return prompt;
+  for (let room = limit, i = 0; i < 8; i++) {
+    const over = measure(prompt) - limit;
+    if (over <= 0) break;
+    room = Math.max(0, room - Math.ceil(over * 1.25));
+    prompt = build(room);
+  }
+  return prompt;
 }
 
 /**
@@ -101,4 +154,14 @@ export function synthesisBudget(limit: number | null): { questionMax?: number; t
 export function synthesisLabel(names: string[], includeOwn?: boolean): string {
   const others = names.join(" · ");
   return tr(includeOwn ? "synth.labelOwn" : "synth.labelAll", { names: others });
+}
+
+/** 서로 검토 라운드의 질문 자리 표시말 — 예: "R3 답변 서로 검토". seq 는 검토한(원래) 라운드 번호. */
+export function reviewRoundLabel(seq: number): string {
+  return tr("review.roundLabel", { n: seq });
+}
+
+/** 서로 검토 턴(에이전트 칸)의 표시말 — 누구의 답변을 검토했는지까지. */
+export function reviewLabel(seq: number, names: string[], includeOwn?: boolean): string {
+  return tr(includeOwn ? "review.labelOwn" : "review.labelAll", { n: seq, names: names.join(" · ") });
 }

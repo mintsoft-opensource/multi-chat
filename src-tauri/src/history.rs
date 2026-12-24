@@ -164,9 +164,18 @@ struct SearchTurn {
     /// 앱이 만든 긴 프롬프트(합쳐 정리하기) 대신 화면에 보이는 표시말.
     #[serde(default)]
     label: Option<String>,
+    /// 붙인 파일 — 파일 이름으로도 대화를 찾게.
+    #[serde(default)]
+    attachments: Vec<AttName>,
 }
 
-/// 대화 파일(JSON)에서 질문·답변 글만 모아 한 덩어리로 잇는다. 형식이 다르면 None.
+#[derive(Deserialize)]
+struct AttName {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// 대화 파일(JSON)에서 질문·답변 글(과 첨부 파일 이름)만 모아 한 덩어리로 잇는다. 형식이 다르면 None.
 fn searchable_text(body: &str) -> Option<String> {
     let parsed: SearchFile = serde_json::from_str(body).ok()?;
     let mut parts = Vec::new();
@@ -177,6 +186,7 @@ fn searchable_text(body: &str) -> Option<String> {
             }
             parts.push(turn.prompt.as_deref().unwrap_or(""));
             parts.push(turn.text.as_deref().unwrap_or(""));
+            parts.extend(turn.attachments.iter().filter_map(|a| a.name.as_deref()));
         }
     }
     Some(parts.join("\n"))
@@ -319,7 +329,7 @@ pub fn export_in(path: &Path, body: &str) -> Result<(), String> {
     })
 }
 
-fn history_dir(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn history_dir(app: &AppHandle) -> Result<PathBuf, String> {
     app.path()
         .app_data_dir()
         .map(|d| d.join("history"))
@@ -341,9 +351,71 @@ pub fn load_chat(app: AppHandle, id: String) -> Result<Option<String>, String> {
     load_in(&history_dir(&app)?, &id)
 }
 
+/// 대화 파일에 적힌 첨부 파일 경로 — 어디에 있든 `"attachments"` 배열 안 객체의 `"path"` 문자열.
+fn attachment_paths(body: &str) -> Vec<String> {
+    fn walk(value: &serde_json::Value, out: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (k, child) in map {
+                    if k == "attachments"
+                        && let serde_json::Value::Array(items) = child
+                    {
+                        out.extend(
+                            items
+                                .iter()
+                                .filter_map(|item| item.get("path")?.as_str())
+                                .map(str::to_string),
+                        );
+                    }
+                    walk(child, out);
+                }
+            }
+            serde_json::Value::Array(items) => items.iter().for_each(|item| walk(item, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
+        walk(&value, &mut out);
+    }
+    out
+}
+
+/// 대화 파일들을 지우고, 지운 대화가 붙인 첨부 파일(앱 첨부 폴더에 복사해 둔 것)도 지운다.
+/// 대화 파일을 못 지웠으면 그 대화의 첨부는 남긴다. 첨부 폴더 밖의 경로는 건드리지 않는다.
+/// 하나를 못 지워도 나머지는 지우고, 첫 오류를 돌려준다.
+fn delete_with_attachments(
+    dir: &Path,
+    attachments: Option<&Path>,
+    ids: &[String],
+) -> Result<(), String> {
+    let mut first = None;
+    for id in ids {
+        // 대화 파일을 지우기 전에 첨부 경로를 읽어 둔다.
+        let paths = load_in(dir, id)
+            .ok()
+            .flatten()
+            .map(|body| attachment_paths(&body))
+            .unwrap_or_default();
+        match delete_in(dir, std::slice::from_ref(id)) {
+            Ok(()) => {
+                if let Some(root) = attachments {
+                    crate::attachments::discard_in(root, &paths);
+                }
+            }
+            Err(e) => {
+                first.get_or_insert(e);
+            }
+        }
+    }
+    first.map_or(Ok(()), Err)
+}
+
 #[tauri::command(async)]
 pub fn delete_chats(app: AppHandle, ids: Vec<String>) -> Result<(), String> {
-    delete_in(&history_dir(&app)?, &ids)
+    let dir = history_dir(&app)?;
+    let attachments = crate::attachments::root_dir(&app).ok();
+    delete_with_attachments(&dir, attachments.as_deref(), &ids)
 }
 
 #[tauri::command(async)]
@@ -441,6 +513,72 @@ mod tests {
         assert_eq!(load_in(&dir, "good").unwrap(), None);
         // 저장 뒤 임시 파일이 남지 않는다
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleting_chats_discards_their_attachments_inside_the_root_only() {
+        let dir = temp_dir("attachments");
+        let root = dir.join("attachments");
+        fs::create_dir_all(root.join("aaaaaaaaaaaa")).unwrap();
+        fs::create_dir_all(root.join("bbbbbbbbbbbb")).unwrap();
+        let inside = root.join("aaaaaaaaaaaa").join("a.png");
+        let nested = root.join("bbbbbbbbbbbb").join("b.txt");
+        let outside = dir.join("user.txt");
+        for f in [&inside, &nested, &outside] {
+            fs::write(f, "x").unwrap();
+        }
+        let body = serde_json::json!({
+            "conversations": { "claude": { "turns": [
+                { "prompt": "p", "attachments": [ { "path": inside }, { "path": outside }, { "name": "no path" } ] },
+                { "deep": { "attachments": [ { "path": nested } ] } }
+            ] } },
+            "attachments": "not an array"
+        })
+        .to_string();
+        assert_eq!(attachment_paths(&body).len(), 3);
+        save_in(&dir, "chat", &body).unwrap();
+        save_in(&dir, "other", "{ broken").unwrap(); // 깨진 파일도 대화는 지운다
+
+        delete_with_attachments(&dir, Some(&root), &["chat".into(), "other".into()]).unwrap();
+        assert!(!inside.exists());
+        assert!(!nested.exists());
+        assert!(!root.join("aaaaaaaaaaaa").exists());
+        assert!(outside.exists(), "첨부 폴더 밖의 파일은 지우지 않는다");
+        assert_eq!(load_in(&dir, "chat").unwrap(), None);
+        assert_eq!(load_in(&dir, "other").unwrap(), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 대화 파일을 못 지우면(다른 프로그램이 지우기를 막고 열어 둔 경우) 그 대화의 첨부도 남긴다.
+    #[cfg(windows)]
+    #[test]
+    fn attachments_stay_when_the_chat_file_cannot_be_deleted() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = temp_dir("attachments-locked");
+        let root = dir.join("attachments");
+        fs::create_dir_all(root.join("cccccccccccc")).unwrap();
+        let kept = root.join("cccccccccccc").join("c.png");
+        let gone = root.join("cccccccccccc").join("d.png");
+        fs::write(&kept, "x").unwrap();
+        fs::write(&gone, "x").unwrap();
+        let body = |p: &Path| {
+            serde_json::json!({ "turns": [{ "attachments": [{ "path": p }] }] }).to_string()
+        };
+        save_in(&dir, "locked", &body(&kept)).unwrap();
+        save_in(&dir, "free", &body(&gone)).unwrap();
+        // 읽기만 함께 허용하고 지우기는 막는다 (FILE_SHARE_READ = 1).
+        let hold = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(dir.join("locked.json"))
+            .unwrap();
+        let ids = ["locked".to_string(), "free".to_string()];
+        assert!(delete_with_attachments(&dir, Some(&root), &ids).is_err());
+        assert!(kept.exists(), "지우지 못한 대화의 첨부는 남는다");
+        assert!(!gone.exists());
+        assert_eq!(load_in(&dir, "free").unwrap(), None);
+        drop(hold);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -579,6 +717,36 @@ mod tests {
         assert_eq!(search_in(&dir, "본문", 10).unwrap().len(), 1);
         assert_eq!(search_in(&dir, "표시말", 10).unwrap().len(), 1);
         assert!(search_in(&dir, "stderr", 10).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_finds_attachment_file_names() {
+        let dir = temp_dir("search-attachments");
+        let body = serde_json::json!({
+            "conversations": { "claude": { "turns": [{
+                "prompt": "이 파일 봐 줘",
+                "text": "",
+                "attachments": [
+                    { "path": "C:/x/aaaaaaaaaaaa/Quarterly-Report.pdf", "name": "Quarterly-Report.pdf", "size": 1, "kind": "file" },
+                    { "path": "C:/x/bbbbbbbbbbbb/no-name.png" }
+                ]
+            }] } }
+        })
+        .to_string();
+        save_in(&dir, "att", &body).unwrap();
+        save_in(&dir, "plain", &chat_json(&[("report 없음", "")])).unwrap();
+
+        let hits = search_in(&dir, "quarterly-report", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "att");
+        assert!(
+            hits[0].snippet.contains("Quarterly-Report.pdf"),
+            "{}",
+            hits[0].snippet
+        );
+        // 경로(폴더 이름)는 검색 대상이 아니다
+        assert!(search_in(&dir, "bbbbbbbbbbbb", 10).unwrap().is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 

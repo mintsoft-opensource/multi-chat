@@ -296,6 +296,17 @@ export function createParser(kind: ParserKind): (line: string) => ParsedEvent[] 
   if (kind === "text") return (line: string) => [{ kind: "text", text: `${stripAnsi(line)}\n` }];
   const st: State = { deltaChars: 0, hasText: false, gap: false, seenItems: new Set() };
   const handler = kind === "codex" ? codex : kind === "gemini" ? gemini : claudeLike;
+  // 같은 오류를 두 번 알리는 CLI 가 있다 (Codex: error 다음 turn.failed 에 같은 글). 마지막으로 낸 오류 글 전체와
+  // 같으면 — 그 사이에 본문 등 다른 이벤트가 있었어도 — 다시 내지 않는다. 앞 오류의 마지막 줄과 같을 뿐인 다른 오류는
+  // 그대로 낸다.
+  let lastError: string | undefined;
+  const once = (events: ParsedEvent[]) =>
+    events.filter((e) => {
+      if (e.kind !== "error") return true;
+      if (e.message === lastError) return false;
+      lastError = e.message;
+      return true;
+    });
   return (line: string) => {
     const trimmed = line.trim();
     if (!trimmed) return [];
@@ -306,6 +317,6 @@ export function createParser(kind: ParserKind): (line: string) => ParsedEvent[] 
     } catch {
       return [{ kind: "raw", text: stripAnsi(line) }];
     }
-    return isObj(obj) ? handler(obj, st) : [];
+    return isObj(obj) ? once(handler(obj, st)) : [];
   };
 }

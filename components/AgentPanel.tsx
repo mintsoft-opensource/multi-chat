@@ -11,6 +11,7 @@ import { fmtSec, useNow } from "@/lib/useNow";
 import { PromptBox } from "./PromptBox";
 import { TurnView } from "./TurnView";
 import { AgentTip, IconButton, agentVars, floatClass } from "./ui";
+import { PanelChanges } from "./WorkspaceChanges";
 
 function StatusLabel({ status, elapsed }: { status?: string; elapsed: number }) {
   const t = useT();
@@ -139,7 +140,8 @@ export function AgentPanel({
       aria-label={def.name}
       data-panel={def.id}
       style={agentVars(def.color)}
-      className="flex h-full min-h-0 min-w-0 flex-1 flex-col"
+      // @container: 머리줄의 변경 조각이 칸 폭에 맞춰 줄어든다 (PanelChanges).
+      className="@container/panel flex h-full min-h-0 min-w-0 flex-1 flex-col"
     >
       <header
         className={clsx(
@@ -200,6 +202,8 @@ export function AgentPanel({
           </button>
         )}
         <span className="ml-auto" />
+        {/* 작업 폴더 분리로 실행했으면 마지막 답변에서 바뀐 파일 — 칸마다 같은 자리에 있어 나란히 견줄 수 있다. */}
+        <PanelChanges turn={last} />
         <StatusLabel status={last?.status} elapsed={last ? (last.endedAt ?? now) - last.startedAt : 0} />
         {busy && (
           <button

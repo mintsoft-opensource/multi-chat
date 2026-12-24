@@ -4,6 +4,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } f
 import clsx from "clsx";
 import {
   ArrowUpLeft,
+  Check,
   ChevronDown,
   Combine,
   Download,
@@ -12,15 +13,19 @@ import {
   RefreshCw,
   Star,
 } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { PRESETS, type AgentDef } from "@/lib/agents";
 import { rich, tn, useT, type MessageKey } from "@/lib/i18n";
 import { MIN_ROW, gridColumns } from "@/lib/layout";
 import { finishedIds, laneGeometry, type Race } from "@/lib/race";
-import { convOf, isBusy, useAgent, useAgents, useApp } from "@/lib/store";
+import { convOf, isBusy, reviewCandidates, useAgent, useAgents, useApp } from "@/lib/store";
 import { fmtSec } from "@/lib/useNow";
 import { AgentPanel } from "./AgentPanel";
+import { SentAttachments } from "./Attachments";
 import { BROADCAST_INPUT_ID } from "./Composer";
 import { openProjectMenu } from "./ProjectMenu";
+import { oneLine } from "./projectFormat";
+import { ReviewIcon, RoundTag, roundTitle } from "./Round";
 import { AgentTip, Button, floatClass, rovingKeyDown } from "./ui";
 
 export type StageMode = "setup" | "welcome" | "panes";
@@ -105,6 +110,8 @@ export function Welcome({ agents, composer }: { agents: AgentDef[]; composer: Re
                   dirs: extra > 0 ? t("stage.runsInDirs", { n: extra + 1 }) : "",
                 })
               : t("stage.noProject")}
+          {/* 작업 폴더 분리를 켜 두었으면 어디서 실행되는지가 달라진다 — 같은 문단에 이어 적는다 (상단 바에서 끈다). */}
+          {agents.length > 0 && project?.isolate && t("stage.isolated")}
         </p>
 
         <div className="mt-7">{composer}</div>
@@ -431,6 +438,121 @@ function SynthMenu({
 }
 
 /**
+ * "서로 검토시키기" — 이 질문에 답한 에이전트들이 서로의 답변을 읽고 짚은 뒤 고친 답을 내게 한다.
+ * 결과는 새 질문(검토 라운드)으로 나란히 온다. 누구를 참여시킬지 고르고 보낸다 (기본은 참여할 수 있는 전부).
+ */
+function ReviewMenu({ roundId, describedBy }: { roundId: string; describedBy?: string }) {
+  const t = useT();
+  const agents = useAgents();
+  // 끝난 답변이 있고 지금 쉬고 있는 에이전트 — 새 배열이 매번 오므로 내용으로 견준다.
+  const candidates = useApp(useShallow((s) => reviewCandidates(s, roundId)));
+  const nextSeq = useApp((s) => s.roundSeq + 1);
+  const [open, setOpen] = useState(false);
+  const [excluded, setExcluded] = useState<string[]>([]);
+  const ref = useDismiss(open, () => setOpen(false));
+  const trigger = useRef<HTMLButtonElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
+  const ready = candidates.length >= 2;
+  const picked = candidates.filter((id) => !excluded.includes(id));
+  useEffect(() => {
+    if (open) panel.current?.querySelector<HTMLButtonElement>('[role="checkbox"]')?.focus();
+  }, [open]);
+
+  const send = () => {
+    const app = useApp.getState();
+    // 보내지 못한 까닭(응답 중·길이 초과 등)은 스토어가 알림으로 알린다.
+    if (!app.crossReview(roundId, picked)) return;
+    setOpen(false);
+    // 결과는 참여한 에이전트 칸마다 다음 답변으로 온다 — 크게 보기 중인 칸이 참여하지 않았으면 나란히 보기로 돌린다.
+    if (app.focused && !picked.includes(app.focused)) app.setFocused(null);
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() => {
+        for (const id of picked) {
+          const el = document.querySelector<HTMLElement>(`[data-panel="${CSS.escape(id)}"] [data-scroller]`);
+          if (el) el.scrollTop = el.scrollHeight;
+        }
+      }),
+    );
+  };
+
+  return (
+    <div ref={ref} className="relative">
+      <button
+        ref={trigger}
+        type="button"
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        aria-describedby={describedBy}
+        disabled={!ready}
+        title={ready ? t("review.actionTitle") : describedBy ? undefined : t("review.unavailable")}
+        onClick={() => setOpen((v) => !v)}
+        className={clsx(stripButton, !ready ? stripOff : open ? "bg-raised text-fg" : stripOn)}
+      >
+        <ReviewIcon />
+        {t("review.action")}
+        <ChevronDown className={ready ? "text-fg-3" : "text-fg-4"} />
+      </button>
+      {open && ready && (
+        <div
+          ref={panel}
+          role="dialog"
+          aria-label={t("review.action")}
+          onKeyDown={(e) => {
+            if (e.key !== "Escape") return;
+            e.stopPropagation();
+            setOpen(false);
+            trigger.current?.focus();
+          }}
+          className={clsx("absolute top-full left-0 z-30 mt-1.5 w-[380px] p-1", floatClass)}
+        >
+          <p className="px-2.5 pt-2 pb-2.5 text-xs leading-[18px] break-keep text-fg-3">
+            {t("review.desc", { n: nextSeq })}
+          </p>
+          <p id={`${roundId}-reviewers`} className="px-2.5 pb-1 text-xs font-medium text-fg-2">
+            {t("review.participants")}
+          </p>
+          <div role="group" aria-labelledby={`${roundId}-reviewers`}>
+            {candidates.map((id) => {
+              const def = agents.find((a) => a.id === id);
+              if (!def) return null;
+              const on = !excluded.includes(id);
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  role="checkbox"
+                  aria-checked={on}
+                  onClick={() => setExcluded((x) => (on ? [...x, id] : x.filter((v) => v !== id)))}
+                  className="flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-[13px] hover:bg-raised"
+                >
+                  <AgentTip color={def.color} hollow={!on} />
+                  <span className={clsx("min-w-0 flex-1 truncate", on ? "text-fg" : "text-fg-3")}>{def.name}</span>
+                  <span
+                    aria-hidden
+                    className={clsx(
+                      "flex size-4 shrink-0 items-center justify-center rounded-[4px]",
+                      on ? "bg-fg text-chassis" : "shadow-[inset_0_0_0_1px_var(--color-line-strong)]",
+                    )}
+                  >
+                    {on && <Check className="size-3" strokeWidth={3} />}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+          <div className="flex items-center gap-2.5 px-1.5 pt-2.5 pb-1.5">
+            <Button size="sm" variant="primary" disabled={picked.length < 2} onClick={send}>
+              {tn("review.send", picked.length)}
+            </Button>
+            {picked.length < 2 && <span className="text-xs break-keep text-fg-3">{t("review.needTwo")}</span>}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
  * 질문 띠의 둘째 줄 — 답변들을 견주는 도구. 답변이 둘 이상 끝나야 쓸 수 있고, 그 전에는 왜 못 쓰는지 옆에 적는다.
  * 좋은 답으로 표시한 에이전트가 있으면 같은 줄 끝에 보인다 (표시는 각 답변 아래에서 한다).
  */
@@ -462,6 +584,7 @@ function RoundTools({ race, visible }: { race: Race; visible: AgentDef[] }) {
         disabled={!ready}
         describedBy={ready ? undefined : reasonId}
       />
+      <ReviewMenu key={race.round.id} roundId={race.round.id} describedBy={ready ? undefined : reasonId} />
       {!ready && (
         <span id={reasonId} className="pl-1.5 text-xs text-fg-3">
           {race.running > 0 ? t("stage.needTwoRunning") : t("stage.needTwo")}
@@ -479,10 +602,18 @@ function RoundTools({ race, visible }: { race: Race; visible: AgentDef[] }) {
   );
 }
 
-/** 지금 답하고 있는 질문은 여기 한 번만 크게. 그 아래에 답변을 견주는 도구, 오른쪽에 도착 막대와 진행 상태. */
+/**
+ * 지금 답하고 있는 질문은 여기 한 번만 크게. 앞에 질문 번호(R3), 아래에 함께 보낸 첨부와 답변을 견주는 도구,
+ * 오른쪽에 도착 막대와 진행 상태. 서로 검토 라운드는 그림과 "검토한 질문" 줄로 무엇을 검토하는지 밝힌다.
+ */
 function RoundHeader({ race, now, visible }: { race: Race; now: number; visible: AgentDef[] }) {
   const t = useT();
   const [open, setOpen] = useState(false);
+  const round = race.round;
+  const review = round.kind === "review";
+  // 검토한 질문 — 오래돼 목록에서 빠졌으면(최근 질문만 남긴다) 번호 없이 라운드에 담아 둔 원래 질문을 보인다.
+  const source = useApp((s) => (round.source ? s.rounds.find((r) => r.id === round.source) : undefined));
+  const sourceText = source ? roundTitle(source) : (round.question ?? "");
   // 숫자는 화면에 칸이 보이는 에이전트만 센다 (race.entries) — 받는 목록에서 뺀 에이전트는 race.hidden 으로 빠져 있다.
   const entries = Object.entries(race.entries);
   const total = entries.length;
@@ -511,8 +642,28 @@ function RoundHeader({ race, now, visible }: { race: Race; now: number; visible:
             !open && "line-clamp-2",
           )}
         >
-          {race.round.prompt}
+          <RoundTag seq={round.seq} className="mr-2 align-[2px]" />
+          {review && <ReviewIcon aria-hidden className="mr-1.5 inline size-[18px] align-[-3px] text-fg-2" />}
+          {roundTitle(round)}
         </button>
+        {review && sourceText && (
+          <p className="mt-0.5 flex min-w-0 items-center gap-2 text-[13px] leading-5 text-fg-3">
+            <span className="shrink-0">{t("review.sourceLabel")}</span>
+            {source && <RoundTag seq={source.seq} />}
+            <span title={sourceText} className="truncate text-fg-2">
+              {oneLine(sourceText, 160)}
+            </span>
+          </p>
+        )}
+        {round.attachments && round.attachments.length > 0 && (
+          // 첨부가 많아도 질문 띠가 두꺼워지지 않게 몇 개만 — 질문을 펼치면 전부 보인다.
+          <SentAttachments
+            items={round.attachments}
+            limit={open ? undefined : 4}
+            onMore={() => setOpen(true)}
+            className="mt-2"
+          />
+        )}
         {total > 1 && <RoundTools race={race} visible={visible} />}
       </div>
       {total > 1 && <FinishBars race={race} now={now} />}

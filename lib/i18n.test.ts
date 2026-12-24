@@ -52,6 +52,60 @@ describe("사전", () => {
       if (k.endsWith("_other")) expect(keys.has(k.replace(/_other$/, "_one")), k).toBe(true);
     }
   });
+
+  it("작업 폴더 분리 문구는 실제 폴더를 한 이름(원래 폴더 · original folder)으로 부르고 사본은 에이전트 작업 폴더라 한다", () => {
+    const isolation = (Object.keys(en) as MessageKey[]).filter((k) =>
+      /^(isolate\.|changes\.|store\.ws|store\.isolate|export\.applied)/.test(k),
+    );
+    for (const k of isolation) expect(en[k], k).not.toMatch(/working folder/i);
+    const real: MessageKey[] = [
+      "store.wsApplied_one",
+      "store.wsApplied_other",
+      "store.wsApplyFailed",
+      "store.wsAlreadyApplied",
+      "store.wsSynced_one",
+      "store.wsSynced_other",
+      "store.isolateNotGit",
+      "store.isolateLater",
+      "isolate.sync",
+      "isolate.syncDesc",
+      "changes.apply",
+      "changes.applied",
+      "changes.skipped_one",
+      "changes.skipped_other",
+      "store.wsCopySkipped_one",
+      "store.wsCopySkipped_other",
+      "export.applied",
+    ];
+    for (const k of real) {
+      expect(en[k], k).toMatch(/original folder/);
+      expect(ko[k], k).toContain("원래 폴더");
+    }
+    const copy: MessageKey[] = [
+      "changes.skippedWhere_one",
+      "changes.skippedWhere_other",
+      "changes.openFolder",
+      "store.wsCopySkipped_one",
+      "store.wsCopySkipped_other",
+      "isolate.triggerOn",
+      "isolate.leadOn",
+      "stage.isolated",
+    ];
+    for (const k of copy) {
+      expect(en[k], k).toMatch(/agent(?:'s)? work folder/);
+      expect(ko[k], k).toContain("에이전트 작업 폴더");
+    }
+    // 사본을 다른 이름(프로젝트 사본)으로 부르지 않는다 — 용어 풀이(isolate.point1)만 "프로젝트의 사본"으로 설명한다.
+    for (const k of isolation.filter((k) => k !== "isolate.point1")) {
+      expect(ko[k], k).not.toMatch(/프로젝트(?:의)? 사본/);
+      expect(en[k], k).not.toMatch(/copy of the project/);
+    }
+    // 용어를 넣느라 말이 겹치거나 어색해지지 않게 ("에이전트마다 자기 에이전트 작업 폴더" · "… is on")
+    for (const k of [...isolation, "stage.isolated" as MessageKey]) {
+      expect(ko[k], k).not.toMatch(/에이전트마다 자기 에이전트/);
+      expect(en[k], k).not.toMatch(/Separate work folders is (?:on|off)/i);
+    }
+  });
 });
 
 describe("번역 함수", () => {

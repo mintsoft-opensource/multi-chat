@@ -1,6 +1,6 @@
 "use client";
 
-import { useLayoutEffect, useRef, type KeyboardEvent } from "react";
+import { useLayoutEffect, useRef, type ClipboardEvent, type KeyboardEvent } from "react";
 import clsx from "clsx";
 
 interface Props {
@@ -13,10 +13,23 @@ interface Props {
   className?: string;
   ariaLabel: string;
   id?: string;
+  /** 붙여넣기 — 전송창이 클립보드의 이미지를 첨부로 받을 때 쓴다. */
+  onPaste?: (e: ClipboardEvent<HTMLTextAreaElement>) => void;
 }
 
 /** Enter 전송 · Shift+Enter 줄바꿈. 한글 IME 조합 중 Enter 는 전송하지 않는다. */
-export function PromptBox({ value, onChange, onSubmit, placeholder, disabled, maxHeight = 220, className, ariaLabel, id }: Props) {
+export function PromptBox({
+  value,
+  onChange,
+  onSubmit,
+  placeholder,
+  disabled,
+  maxHeight = 220,
+  className,
+  ariaLabel,
+  id,
+  onPaste,
+}: Props) {
   const ref = useRef<HTMLTextAreaElement>(null);
 
   useLayoutEffect(() => {
@@ -43,6 +56,7 @@ export function PromptBox({ value, onChange, onSubmit, placeholder, disabled, ma
       placeholder={placeholder}
       onChange={(e) => onChange(e.target.value)}
       onKeyDown={onKeyDown}
+      onPaste={onPaste}
       className={clsx(
         "block w-full resize-none bg-transparent leading-6 text-fg placeholder:text-fg-3 focus:outline-none focus-visible:outline-none",
         className,

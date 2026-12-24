@@ -1,6 +1,6 @@
 {
   "name": "multi-chat",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "private": true,
   "description": "Ask Claude Code, Codex, Gemini, and Qwen CLIs at the same time from one desktop app",
   "scripts": {
@@ -15,6 +15,7 @@
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",
     "@tauri-apps/plugin-dialog": "^2.9.0",
+    "@tauri-apps/plugin-notification": "^2.8.1",
     "@tauri-apps/plugin-opener": "^2.7.3",
     "@tauri-apps/plugin-process": "^2.4.0",
     "@tauri-apps/plugin-updater": "^2.14.1",

@@ -13,6 +13,14 @@ vi.mock("@tauri-apps/api/core", () => ({
 const updater = vi.hoisted(() => ({ check: vi.fn() }));
 vi.mock("@tauri-apps/plugin-updater", () => updater);
 vi.mock("@tauri-apps/plugin-process", () => ({ relaunch: vi.fn(async () => {}) }));
+const notification = vi.hoisted(() => ({
+  isPermissionGranted: vi.fn(async () => false),
+  requestPermission: vi.fn(async () => "granted"),
+  sendNotification: vi.fn(),
+}));
+vi.mock("@tauri-apps/plugin-notification", () => notification);
+const appWindow = vi.hoisted(() => ({ isFocused: vi.fn(async () => true), isMinimized: vi.fn(async () => false) }));
+vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => appWindow }));
 
 const { setLocale } = await import("./i18n");
 const bridge = await import("./bridge");
@@ -120,6 +128,132 @@ describe("업데이트", () => {
     await expect(bridge.installUpdate()).rejects.toThrow("timeout");
     expect(u.close).toHaveBeenCalled();
     expect(sent()).not.toContain("prepare_update");
+  });
+});
+
+describe("작업 폴더 분리·첨부·알림 명령", () => {
+  it("worktree 명령은 계약대로의 이름·인자로 부른다", async () => {
+    await bridge.workspaceProbe("D:\\api");
+    await bridge.workspacePrepare("D:\\api", "c1", "claude");
+    await bridge.workspaceCapture("D:\\wt", "b");
+    await bridge.workspaceDiff("D:\\wt", "b", "h");
+    await bridge.workspaceApply("D:\\api", "D:\\wt", "b", "h");
+    await bridge.workspaceSync("D:\\api", "c1");
+    await bridge.workspaceRemove(["c1"]);
+    expect(await bridge.workspaceRemove([])).toBe(0); // 지울 것이 없으면 부르지 않는다
+    const calls = core.invoke.mock.calls.filter(([cmd]) => cmd !== "set_locale");
+    expect(calls).toEqual([
+      ["workspace_probe", { source: "D:\\api" }, undefined],
+      ["workspace_prepare", { source: "D:\\api", chatId: "c1", agentId: "claude" }, undefined],
+      ["workspace_capture", { root: "D:\\wt", base: "b" }, undefined],
+      ["workspace_diff", { root: "D:\\wt", base: "b", head: "h" }, undefined],
+      ["workspace_apply", { source: "D:\\api", root: "D:\\wt", base: "b", head: "h" }, undefined],
+      ["workspace_sync", { source: "D:\\api", chatId: "c1" }, undefined],
+      ["workspace_remove", { chatIds: ["c1"] }, undefined],
+    ]);
+  });
+
+  it("에이전트 작업 폴더가 있는 대화는 대화 id 를 넘겨 묻는다 — 물을 대화가 없으면 부르지 않는다", async () => {
+    core.invoke.mockImplementation(async (cmd) => (cmd === "workspace_copies" ? ["c2"] : undefined));
+    expect(await bridge.workspaceCopies(["c1", "c2"])).toEqual(["c2"]);
+    expect(await bridge.workspaceCopies([])).toEqual([]);
+    expect(core.invoke.mock.calls.filter(([cmd]) => cmd === "workspace_copies")).toEqual([
+      ["workspace_copies", { chatIds: ["c1", "c2"] }, undefined],
+    ]);
+  });
+
+  it("한 번에 넘길 수 있는 수보다 많으면 나눠 묻고 답을 합친다", async () => {
+    const ids = Array.from({ length: bridge.COPIES_PER_CALL * 2 + 1 }, (_, i) => `c${i}`);
+    core.invoke.mockImplementation(async (cmd, args) =>
+      cmd === "workspace_copies" ? (args as { chatIds: string[] }).chatIds.filter((id) => id.endsWith("0")) : undefined,
+    );
+    const found = await bridge.workspaceCopies(ids);
+    const calls = core.invoke.mock.calls.filter(([cmd]) => cmd === "workspace_copies");
+    expect(calls.map(([, args]) => (args as { chatIds: string[] }).chatIds.length)).toEqual([
+      bridge.COPIES_PER_CALL,
+      bridge.COPIES_PER_CALL,
+      1,
+    ]);
+    expect(calls.flatMap(([, args]) => (args as { chatIds: string[] }).chatIds)).toEqual(ids);
+    expect(found).toEqual(ids.filter((id) => id.endsWith("0")));
+  });
+
+  it("데모(브라우저)에서는 백엔드를 부르지 않고 저장해 둔 대화 기록으로 답한다", async () => {
+    const body = (isolated: boolean) =>
+      JSON.stringify({ conversations: { claude: { sessionId: "s1", turns: [], ...(isolated ? { isolated } : {}) } } });
+    vi.stubGlobal("window", {});
+    try {
+      await bridge.saveChat("demo-isolated", body(true));
+      await bridge.saveChat("demo-plain", body(false));
+      expect(await bridge.workspaceCopies(["demo-isolated", "demo-plain", "demo-missing"])).toEqual(["demo-isolated"]);
+    } finally {
+      vi.stubGlobal("window", { __TAURI_INTERNALS__: {} });
+    }
+    expect(sent()).toEqual([]);
+  });
+
+  it("창을 보고 있는지는 창 API 로 본다 — 초점이 없거나 최소화면 보고 있지 않다", async () => {
+    const at = async (focused: boolean, minimized: boolean) => {
+      appWindow.isFocused.mockResolvedValueOnce(focused);
+      appWindow.isMinimized.mockResolvedValueOnce(minimized);
+      return bridge.windowInBackground();
+    };
+    expect(await at(true, false)).toBe(false);
+    expect(await at(false, false)).toBe(true);
+    expect(await at(true, true)).toBe(true);
+    expect(await at(false, true)).toBe(true);
+  });
+
+  it("첨부 사본 정리는 남길 경로를 넘겨 부른다", async () => {
+    core.invoke.mockImplementation(async (cmd) => (cmd === "attachments_sweep" ? 3 : undefined));
+    expect(await bridge.attachmentsSweep(["C:\\att\\a1\\x.png"])).toBe(3);
+    expect(core.invoke.mock.calls.filter(([cmd]) => cmd === "attachments_sweep")).toEqual([
+      ["attachments_sweep", { keep: ["C:\\att\\a1\\x.png"] }, undefined],
+    ]);
+  });
+
+  it("붙여 넣은 이미지는 바이트 그대로 보내고 확장자는 머리글로", async () => {
+    const bytes = new Uint8Array([1, 2, 3]);
+    await bridge.savePastedImage(bytes, "png");
+    const call = core.invoke.mock.calls.find(([cmd]) => cmd === "save_pasted_image");
+    expect(call).toEqual(["save_pasted_image", bytes, { headers: { "x-ext": "png" } }]);
+  });
+
+  it("첨부 폴더는 한 번만 묻는다 — 실패는 기억하지 않는다", async () => {
+    core.invoke.mockImplementation(async (cmd) => {
+      if (cmd === "attachments_dir") throw new Error("not ready");
+      return undefined;
+    });
+    await expect(bridge.attachmentsDir()).rejects.toThrow("not ready");
+    core.invoke.mockImplementation(async (cmd) => (cmd === "attachments_dir" ? "C:\\att" : undefined));
+    expect(await bridge.attachmentsDir()).toBe("C:\\att");
+    expect(await bridge.attachmentsDir()).toBe("C:\\att");
+    expect(sent().filter((c) => c === "attachments_dir")).toHaveLength(2);
+  });
+
+  it("드롭한 경로를 폴더와 파일로 나누고 없는 경로는 뺀다", async () => {
+    core.invoke.mockImplementation(async (cmd) =>
+      cmd === "classify_paths"
+        ? [
+            { path: "D:\\api", kind: "dir", folder: "D:\\api" },
+            { path: "D:\\a.png", kind: "file", folder: "D:\\" },
+            { path: "D:\\gone", kind: "missing", folder: null },
+          ]
+        : undefined,
+    );
+    expect(await bridge.classifyDropped(["D:\\api", "D:\\a.png", "D:\\gone"])).toEqual({
+      dirs: ["D:\\api"],
+      files: ["D:\\a.png"],
+    });
+  });
+
+  it("OS 알림: 처음 한 번만 권한을 묻고, 거절하면 다시 묻지 않고 조용히 넘어간다", async () => {
+    notification.isPermissionGranted.mockResolvedValue(false);
+    notification.requestPermission.mockResolvedValueOnce("denied");
+    expect(await bridge.osNotify("제목", "본문")).toBe(false);
+    expect(await bridge.osNotify("제목", "본문")).toBe(false);
+    expect(notification.requestPermission).toHaveBeenCalledTimes(1);
+    expect(notification.sendNotification).not.toHaveBeenCalled();
   });
 });
 

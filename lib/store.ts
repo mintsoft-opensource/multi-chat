@@ -15,12 +15,17 @@ import {
   type AgentDef,
   type CustomAgent,
 } from "./agents";
+import { MAX_ATTACHMENTS, attachmentsPreamble, imagePaths } from "./attachments";
 import {
+  attachFiles,
+  attachmentsDir,
+  attachmentsSweep,
   cancelRun,
   defaultCwd,
   deleteChats,
   deleteSecret,
   detectAgents,
+  discardAttachments,
   existingDirs,
   exportMarkdown,
   getPlatform,
@@ -29,8 +34,16 @@ import {
   runningInstalls,
   runProcess,
   saveChat,
+  savePastedImage,
   secretStatus,
   setSecret,
+  workspaceApply,
+  workspaceCapture,
+  workspaceDiff,
+  workspacePrepare,
+  workspaceProbe,
+  workspaceRemove,
+  workspaceSync,
 } from "./bridge";
 import {
   chatTitle,
@@ -54,6 +67,7 @@ import {
   type LanguagePref,
   type MessageKey,
 } from "./i18n";
+import { notifyTurnEnd } from "./notify";
 import { createParser, stripAnsi, type ParsedEvent } from "./parsers";
 import {
   dirsPreamble,
@@ -65,9 +79,29 @@ import {
   type Project,
 } from "./projects";
 import { isFinished, roundTurn } from "./race";
-import { buildSynthesisPrompt, synthesisBudget, synthesisLabel } from "./synthesis";
+import {
+  buildReviewPrompt,
+  buildSynthesisPrompt,
+  fitPrompt,
+  reviewLabel,
+  reviewRoundLabel,
+  synthesisBudget,
+  synthesisLabel,
+} from "./synthesis";
 import { safeSlice } from "./text";
-import type { AgentStatus, Permission, RunEvent, SecretStatus } from "./tools";
+import {
+  WORKSPACE_SKIP_LIMIT,
+  type AgentStatus,
+  type Attachment,
+  type FileChange,
+  type Permission,
+  type RunEvent,
+  type SecretStatus,
+  type WorkspaceDiff,
+  type WorkspaceInfo,
+} from "./tools";
+
+export type { Attachment, FileChange, WorkspaceDiff } from "./tools";
 
 export type TurnStatus = "running" | "done" | "error" | "cancelled";
 
@@ -105,21 +139,85 @@ export interface Turn {
   command?: string;
   /** 세션이 없어서 이전 대화를 프롬프트에 붙여 보냈는지. */
   usedHistoryFallback?: boolean;
+  /**
+   * 세션이 없어도 이전 문답을 붙이지 않고 보낸 턴 (ask 의 history: false — 필요한 내용을 프롬프트에 이미 담은
+   * 합쳐 정리하기·서로 검토). 다시 보내기도 그대로 보낸다.
+   */
+  noHistory?: boolean;
+  /**
+   * 세션을 이어 가는 프롬프트로 보낸 합쳐 정리하기·서로 검토 턴: 세션이 없을 때 대신 보낼 프롬프트(자기 답을 직접
+   * 담는다)를 다시 만들 재료 — ask 의 opts.fresh. 프롬프트 전문은 저장하지 않는다. 다시 보낼 때 세션이 없어졌으면
+   * 이것으로 다시 만들어 보낸다.
+   */
+  fresh?: FreshRecipe;
+  /** 작업 폴더 분리로 실행한 턴 — 에이전트 worktree 와 이 턴에서 바뀐 파일. 공유 폴더에서 실행했으면 없다. */
+  workspace?: TurnWorkspace;
+  /** 이 질문에 함께 보낸 첨부 (전송창에서 보낸 동시 질문만). */
+  attachments?: Attachment[];
+}
+
+/**
+ * 세션 없이 보낼 합쳐 정리하기·서로 검토 프롬프트(자기 답을 직접 담는다)를 다시 만들 재료 — 지금 대화의 라운드·답에서
+ * 다시 만든다 (freshPrompt).
+ * - synthesis: round 라운드의 sources 답변들을 합쳐 정리한다.
+ * - review: round 라운드에서 peers 가 낸 답을 서로 검토한다 (자기 것은 빼고 본다).
+ */
+export type FreshRecipe =
+  | { kind: "synthesis"; round: string; sources: string[] }
+  | { kind: "review"; round: string; peers: string[] };
+
+/**
+ * 작업 폴더 분리(git worktree)로 실행한 턴의 기록. base..head 가 이 턴에서 에이전트가 바꾼 내용이다.
+ * - pending: 턴이 끝나 바뀐 내용을 확인(capture)하는 중 — 끝나면 head·files 가 채워지거나 error 가 남는다.
+ * - head 가 없으면 바뀐 내용을 확인하지 못한 것 (error 에 이유). files 가 [] 면 바뀐 파일이 없다.
+ * - skipped: 너무 커서 기록(files)에서 빠진 새 파일 — worktree 에만 남고 적용되지 않는다. 없으면 필드도 없다.
+ * - appliedAt: 원래 작업 폴더에 적용한 시각.
+ */
+export interface TurnWorkspace {
+  /** 원래 작업 폴더 (적용할 곳). */
+  source: string;
+  /** 이 대화·에이전트의 worktree 루트. */
+  root: string;
+  /** 실행 직전 worktree 의 커밋. */
+  base: string;
+  head?: string;
+  files?: FileChange[];
+  skipped?: string[];
+  pending?: boolean;
+  error?: string;
+  appliedAt?: number;
 }
 
 export interface Conversation {
   sessionId: string | null;
   turns: Turn[];
+  /**
+   * 세션이 만들어질 때 작업 폴더 분리로 실행했는지 — CLI 세션은 폴더에 묶이므로, 분리 여부가 지금과 다르면
+   * 그 세션은 이어 가지 않고 앞선 문답을 붙여 새로 시작한다. 없으면 false (공유 폴더).
+   */
+  isolated?: boolean;
 }
 
 export interface Round {
   id: string;
   seq: number;
+  /** 질문 — 서로 검토 라운드면 짧은 표시말 ("R3 답변 서로 검토"). */
   prompt: string;
   agentIds: string[];
   startedAt: number;
   /** 이 질문에서 '좋은 답'으로 표시한 에이전트 (하나만). */
   best?: string;
+  /** "review" = 다른 라운드의 답변을 에이전트끼리 서로 검토하게 한 라운드 (crossReview). */
+  kind?: "review";
+  /** 서로 검토 라운드가 검토한 원래 라운드 id. */
+  source?: string;
+  /**
+   * 서로 검토 라운드가 검토한 원래 질문 (prompt 는 표시말). 원래 라운드가 오래돼 목록에서 빠져도 이 라운드를
+   * 다시 검토할 수 있게 담아 둔다.
+   */
+  question?: string;
+  /** 이 질문에 함께 보낸 첨부. */
+  attachments?: Attachment[];
 }
 
 export interface AgentPrefs {
@@ -136,6 +234,8 @@ export interface Settings {
   custom: CustomAgent[];
   /** 화면 언어. 없으면 auto (시스템 언어). */
   language?: LanguagePref;
+  /** 창을 보고 있지 않을 때 답이 다 오면 OS 알림을 띄울지. 없으면 켜짐. */
+  notify?: boolean;
 }
 
 export interface InstallState {
@@ -162,7 +262,8 @@ export interface InstallState {
 export interface Toast {
   id: string;
   text: string;
-  tone: "ok" | "danger";
+  /** ok 성공 · danger 실패 · info 알아 둘 것 (실패가 아닌 정보). */
+  tone: "ok" | "danger" | "info";
 }
 
 export type LayoutMode = "auto" | "columns";
@@ -219,6 +320,11 @@ interface AppState {
   panelDrafts: Record<string, string>;
   /** 앱 업데이트를 받는 중 (lib/update.ts 가 켠다) — 곧 앱이 다시 시작되므로 새 질문·설치를 받지 않는다. */
   updating: boolean;
+  /**
+   * 동시 전송창에 넣어 둔 첨부 (최대 MAX_ATTACHMENTS 개, 앱을 다시 켜도 남는다).
+   * 보내면(broadcast 가 true) 비워지고, 빼면(removeAttachment) 사본 파일도 지운다.
+   */
+  attachments: Attachment[];
   setPanelDraft: (id: string, v: string) => void;
 
   detect: () => Promise<void>;
@@ -237,6 +343,11 @@ interface AppState {
   setProjectRoot: (id: string, dir: string) => void;
   renameProject: (id: string, name: string) => void;
   removeProject: (id: string) => void;
+  /**
+   * 작업 폴더 분리를 켜고 끈다 (프로젝트마다). 그 프로젝트에 응답 중인 대화가 있으면 알리고 바꾸지 않는다.
+   * 켜면 다음 질문부터 에이전트마다 자기 git worktree 에서 실행한다 (git 저장소가 아니면 공유 폴더에서, 턴에 경고).
+   */
+  setIsolation: (projectId: string, on: boolean) => void;
   /** 지금 프로젝트에서 빈 새 대화를 연다. */
   newChat: () => void;
   /** 저장된 대화를 연다 (다른 프로젝트의 대화면 프로젝트도 바뀐다). */
@@ -249,24 +360,55 @@ interface AppState {
   flushChats: () => Promise<void>;
   setPermission: (p: Permission) => void;
   setLanguage: (language: LanguagePref) => void;
+  /** 완료 알림 켜기·끄기. */
+  setNotify: (on: boolean) => void;
   setAgentPrefs: (id: string, patch: AgentPrefs) => void;
   saveCustom: (agent: CustomAgent) => void;
   removeCustom: (id: string) => void;
   setFocused: (id: string | null) => void;
-  /** 받는 에이전트들에게 한 번에 묻는다. 한 곳에도 보내지 못했으면 false — 화면은 그때 입력을 비우지 않는다. */
+  /**
+   * 받는 에이전트들에게 한 번에 묻는다. 전송창의 첨부(attachments)도 함께 보낸다.
+   * 한 곳에도 보내지 못했으면 false — 화면은 그때 입력과 첨부를 비우지 않는다. 질문 글이 비어 있으면 첨부만으로는 보내지 않는다.
+   */
   broadcast: (prompt: string) => boolean;
   /**
    * 한 에이전트에게 묻는다. 보내지 못했으면(응답 중·불러오는 중·업데이트 중·길이 초과) 곧바로 false,
    * 보냈으면 실행이 시작될 때까지 기다릴 수 있는 Promise.
    * opts.label: 질문 자리에 prompt 대신 보일 짧은 표시말 (앱이 만든 긴 프롬프트를 보낼 때).
    * opts.history: false 면 세션이 없어도 이전 문답을 붙이지 않는다 (필요한 내용을 프롬프트에 이미 담은 경우).
+   * opts.attachments: 함께 보낼 첨부 — 프롬프트 앞에 경로 목록을 붙이고(길이 검사에 포함), 턴에 기록한다.
+   * opts.fresh: 세션을 이어 갈 줄 알고 만든 prompt 를, 세션을 못 쓰게 되면(보낼 때 이미 없음·실행 직전에 분리할 수
+   * 없게 됨) 대신 보낼 프롬프트의 재료 — 세션이 기억할 내용(자기 답)을 직접 담아 이전 문답 없이 보낸다 (합쳐
+   * 정리하기·서로 검토). 재료가 사라졌으면(라운드가 빠짐) prompt 를 그대로 보낸다.
    */
   ask: (
     id: string,
     prompt: string,
     roundId?: string,
-    opts?: { label?: string; history?: boolean },
+    opts?: { label?: string; history?: boolean; attachments?: Attachment[]; fresh?: FreshRecipe },
   ) => false | Promise<void>;
+  /**
+   * 서로 검토시키기: roundId 라운드의 끝난 답변들을 참여 에이전트끼리 서로 검토하게 한다. 각 에이전트는 다른 참여
+   * 에이전트들의 답변에서 틀린 곳·빠진 곳을 짚고 자기 답변과 견줘 고친 최종 답변을 쓴다. 결과는 새 라운드
+   * (kind "review", source = roundId)로 나란히 나온다.
+   * agentIds: 참여 에이전트 (없으면 reviewCandidates). 끝난 답변이 2개 이상이어야 한다. 보냈으면 true.
+   */
+  crossReview: (roundId: string, agentIds?: string[]) => boolean;
+  /**
+   * 작업 폴더 분리로 실행한 턴의 차이 (unified diff). 아직 확인 중이거나 확인하지 못했으면 지금 언어의 오류로 거절된다.
+   * 바뀐 파일이 없으면 빈 글.
+   */
+  loadWorkspaceDiff: (agentId: string, turnId: string) => Promise<WorkspaceDiff>;
+  /** 그 턴의 변경을 원래 작업 폴더에 적용한다 (열린 대화의 턴). 결과는 알림으로도 알린다. 적용했으면 true. */
+  applyWorkspace: (agentId: string, turnId: string) => Promise<boolean>;
+  /** 열린 대화의 에이전트 worktree 를 모두 지금 작업 폴더 상태로 맞춘다 (응답 중이면 알리고 하지 않는다). */
+  syncWorkspaces: () => Promise<void>;
+  /** 파일들을 전송창 첨부로 넣는다 (앱의 첨부 폴더로 복사). 넘치는 것·실패한 것은 알린다. */
+  attachPaths: (paths: string[]) => Promise<void>;
+  /** 붙여 넣은 이미지를 첨부로 넣는다. ext: 확장자 (점 없이, 예: png). */
+  attachPasted: (bytes: Uint8Array, ext: string) => Promise<void>;
+  /** 전송창 첨부 하나를 뺀다 (사본 파일도 지운다). path 는 Attachment.path. */
+  removeAttachment: (path: string) => void;
   /** 그 질문(라운드)에서 '좋은 답'을 표시한다. 이미 표시된 에이전트를 다시 고르면 지운다. */
   setBest: (roundId: string, agentId: string) => void;
   /**
@@ -338,10 +480,142 @@ const APP_NOTICE = "[multi-chat] ";
 
 /** 프로세스 시작 전에 들어온 중지 요청 (턴 id). */
 const cancelRequested = new Set<string>();
+/** 프로세스를 띄우기 전 기다리는 중인 턴 id → 그 기다림을 끝내는 함수 — 중지를 누르면 바로 끝낸다 (ask 의 run). */
+const stopWaiting = new Map<string, () => void>();
+
+/** 프로세스가 뜨기 전에 누른 중지를 남기고, 그 턴이 무엇을 기다리고 있으면 바로 끝낸다. */
+function requestEarlyStop(turnId: string) {
+  cancelRequested.add(turnId);
+  stopWaiting.get(turnId)?.();
+}
+/** 기다리던 중에 중지를 눌렀다는 표시 (ask 의 untilStopped). */
+const STOPPED = Symbol("stopped");
+/** 백엔드 호출 결과를 오류까지 값으로 받는다 — 중지와 견줄 때 try 없이 가르려고. */
+const settled = <T>(job: Promise<T>): Promise<{ value: T } | { error: string }> =>
+  job.then(
+    (value) => ({ value }),
+    (err: unknown) => ({ error: String(err) }),
+  );
+/** git 이 없거나 저장소가 아니라는 백엔드 오류면 그 알림 키, 아니면 null. */
+const gitMissing = (msg: string): MessageKey | null =>
+  msg.includes("[no-git]") ? "store.isolateNoGit" : msg.includes("[not-git]") ? "store.isolateNotGit" : null;
 /** 백엔드가 같은 설치 명령을 거절할 때 오류 앞에 붙이는 표식 (runner.rs 의 INSTALL_BUSY 와 같음). 언어와 무관하다. */
 export const INSTALL_BUSY = "[install-busy]";
 /** 이전 화면이 시작한 설치가 끝났는지 다시 묻는 간격. */
 export const RESTORE_POLL_MS = 3000;
+
+// ── 작업 폴더 분리 ─────────────────────────────────────────
+/** 백엔드 오류 글의 머리 표식 ([not-git] 등)과 그 앞의 "Error: " 를 뗀다 — 화면에는 설명만 보인다. */
+const untag = (msg: string) => msg.replace(/^(?:Error:\s*)?\[[a-z-]+\]\s*/i, "");
+/**
+ * 적용 중인 턴 id → 그 턴의 대화 id 와 적용 작업. 단추를 연달아 눌러 같은 변경을 두 번 적용하지 않게 하고, 적용하는
+ * 동안 다른 대화로 옮겨도 그 대화의 메모리 사본을 비우지 않는다 (적용 시각을 담을 곳). 대화를 지울 때도 기다린다.
+ */
+const applying = new Map<string, { chatId: string; job: Promise<unknown> }>();
+/**
+ * 진행 중인 worktree 작업 — 끝난 턴의 바뀐 내용 확인(`대화id:에이전트id`)과 대화의 다시 맞추기(대화 id).
+ * 같은 worktree 를 다시 준비·맞추기·지우기 전에 끝나기를 기다린다 — 백엔드 잠금에 기대지 않고, 다음 턴의
+ * 기준(base)이 확인을 마친 상태 위에 서게.
+ */
+const captures = new Map<string, Promise<void>>();
+const syncs = new Map<string, Promise<unknown>>();
+
+/** 그 대화들의 진행 중인 worktree 작업(바뀐 내용 확인·다시 맞추기·적용)이 모두 끝날 때까지. 실패해도 끝난 것으로 본다. */
+function workspaceIdle(chatIds: string[]): Promise<unknown> {
+  const mine = (key: string) => chatIds.some((id) => key === id || key.startsWith(`${id}:`));
+  const jobs = [
+    ...[...captures, ...syncs].filter(([key]) => mine(key)).map(([, job]) => job),
+    ...[...applying.values()].filter((a) => chatIds.includes(a.chatId)).map((a) => a.job),
+  ];
+  return Promise.all(jobs.map((job) => job.catch(() => {})));
+}
+
+/**
+ * 중지로 결과를 버린 worktree 준비에서 원래 폴더에서 옮기지 못한 큰 새 파일 (`대화id:에이전트id`). 그 사본은 남아
+ * 다음 턴이 이어 쓰는데, 이어 쓸 때는 백엔드가 다시 알리지 않는다 — 다음 턴에 한 번 알리고 지운다.
+ */
+const lostSkipped = new Map<string, string[]>();
+
+/** 그 대화들의 lostSkipped 를 지운다 (대화를 지우거나 원래 폴더 상태로 다시 맞춘 뒤). */
+function forgetLostSkipped(chatIds: string[]) {
+  for (const key of [...lostSkipped.keys()]) if (chatIds.some((id) => key.startsWith(`${id}:`))) lostSkipped.delete(key);
+}
+
+/**
+ * 중지로 결과를 버린 worktree 준비도 끝날 때까지 그 대화·에이전트의 worktree 작업으로 친다 (workspaceIdle) — 먼저
+ * 지우면 사본과 저장소의 worktree 등록이 고아로 남는다. 새로 만든 사본이 옮기지 못한 파일은 남겨 둔다 (lostSkipped).
+ */
+function abandonPrepare(key: string, job: Promise<WorkspaceInfo>) {
+  const done: Promise<void> = job
+    .then(
+      (info) => {
+        if (info.skipped?.length) lostSkipped.set(key, info.skipped);
+      },
+      () => {},
+    )
+    .finally(() => {
+      if (captures.get(key) === done) captures.delete(key);
+    });
+  captures.set(key, done);
+}
+
+/** 원래 폴더에서 worktree 로 옮기지 못한 큰 새 파일 알림 (몇 개만 적는다). 없으면 null. */
+function copySkippedNote(paths: string[] | undefined): string | null {
+  if (!paths?.length) return null;
+  const SHOWN = 3;
+  const files = [
+    ...paths.slice(0, SHOWN),
+    ...(paths.length > SHOWN ? [tr("common.more", { n: paths.length - SHOWN })] : []),
+  ].join(", ");
+  const limit = `${formatNumber(WORKSPACE_SKIP_LIMIT / (1024 * 1024))} MB`;
+  return tn("store.wsCopySkipped", paths.length, { limit, files });
+}
+
+/** 메모리에 있는 첨부 경로 — 전송창, 열린 대화와 뒤에 둔 대화(stash)의 턴·라운드. */
+function attachmentsInMemory(s: Pick<AppState, "attachments" | "conversations" | "rounds" | "stash">): string[] {
+  const sessions = [s, ...Object.values(s.stash)];
+  const lists = [
+    s.attachments,
+    ...sessions.flatMap((k) => [
+      ...Object.values(k.conversations).flatMap((c) => c.turns.map((t) => t.attachments ?? [])),
+      ...k.rounds.map((r) => r.attachments ?? []),
+    ]),
+  ];
+  return [...new Set(lists.flat().map((a) => a.path))];
+}
+
+/** 앱을 켠 뒤 첨부 사본 정리를 이미 했는지 (한 번만). */
+let attachmentsSwept = false;
+
+/** 지금 프로젝트에서 보내는 질문을 작업 폴더 분리로 실행할지 (분리를 켰고, 분리할 수 없다고 알려진 폴더가 아님). */
+function isolating(s: Pick<AppState, "projects" | "activeProject">): boolean {
+  const p = s.projects.find((x) => x.id === s.activeProject);
+  return !!p?.isolate && !!p.dirs[0] && !p.isolateUnavailable;
+}
+
+/** 작업 폴더가 바뀐 프로젝트 — 분리할 수 있는지 알아낸 결과는 예전 폴더의 것이라 버린다. */
+function withRoot(p: Project, dirs: string[]): Project {
+  const { isolateUnavailable: _stale, ...rest } = p;
+  return { ...rest, dirs };
+}
+
+/** 그 폴더를 작업 폴더로 쓰는 프로젝트에 분리할 수 있는지 알아낸 결과를 적는다 (바뀌는 것이 없으면 그대로). */
+function markIsolateUnavailable(source: string, unavailable: boolean) {
+  const stale = (p: Project) => !!p.dirs[0] && samePath(p.dirs[0], source) && !!p.isolateUnavailable !== unavailable;
+  useApp.setState((st) =>
+    st.projects.some(stale)
+      ? {
+          projects: st.projects.map((p) =>
+            !stale(p) ? p : unavailable ? { ...p, isolateUnavailable: true } : withRoot(p, p.dirs),
+          ),
+        }
+      : {},
+  );
+}
+
+/** 바뀐 내용을 아직 확인(capture)하는 턴이 있는 대화 — 결과를 담을 때까지 메모리 사본을 비우지 않는다. */
+const workspacePending = (c: Pick<ChatSession, "conversations">) =>
+  Object.values(c.conversations).some((x) => x.turns.some((t) => t.workspace?.pending));
 
 // ── 대화 저장 ─────────────────────────────────────────────
 /** 대화 id → 진행 중인 저장. */
@@ -392,8 +666,15 @@ function persistChat(id: string): Promise<void> {
     }
     if (ok)
       useApp.setState((s) => {
-        // 열린 대화와 뒤에서 아직 답변을 받는 대화는 메모리에 둔다.
-        if (s.activeChat === id || !s.stash[id] || chatBusy(s.stash[id])) return {};
+        // 열린 대화와 뒤에서 아직 답변을 받는(또는 바뀐 내용을 확인하거나 적용하는) 대화는 메모리에 둔다.
+        if (
+          s.activeChat === id ||
+          !s.stash[id] ||
+          chatBusy(s.stash[id]) ||
+          workspacePending(s.stash[id]) ||
+          [...applying.values()].some((a) => a.chatId === id)
+        )
+          return {};
         const stash = { ...s.stash };
         delete stash[id];
         return { stash };
@@ -404,27 +685,34 @@ function persistChat(id: string): Promise<void> {
 }
 
 /**
- * 대화 파일을 지운다 — 진행 중인 저장이 끝난 뒤에 지워서 되살아나지 않게 한다.
- * 지울 id 는 먼저 휴지통(chatTrash, 저장됨)에 넣고 지운 뒤에 뺀다. 그 사이 앱이 닫히거나 실패하면 다음 실행 때 다시 지운다.
+ * 대화 파일과 그 대화의 에이전트 worktree 를 지운다 — 진행 중인 바뀐 내용 확인·다시 맞추기와 저장이 끝난 뒤에
+ * 지워서 되살아나거나 지우는 도중의 worktree 를 건드리지 않게 한다.
+ * 지울 id 는 먼저 휴지통(chatTrash, 저장됨)에 넣고 둘 다 지운 뒤에 뺀다. 그 사이 앱이 닫히거나 하나라도 실패하면
+ * 알리고, 다음 실행 때 다시 지운다 (restoreChat).
  */
 function removeChatFiles(ids: string[]) {
   if (!ids.length) return;
   useApp.setState((s) => ({ chatTrash: [...new Set([...s.chatTrash, ...ids])] }));
-  void Promise.all(ids.map((id) => saving.get(id)))
-    .then(() => deleteChats(ids))
-    .then(() => useApp.setState((s) => ({ chatTrash: s.chatTrash.filter((x) => !ids.includes(x)) })))
-    .catch((err) =>
-      useApp.setState((s) => ({
-        toasts: [
-          ...s.toasts,
-          {
-            id: newId(),
-            text: tr("store.deleteFailed", { error: String(err) }),
-            tone: "danger" as const,
-          },
-        ],
-      })),
-    );
+  const warn = (key: MessageKey) => (err: unknown) => {
+    useApp.setState((s) => ({
+      toasts: [...s.toasts, { id: newId(), text: tr(key, { error: untag(String(err)) }), tone: "danger" as const }],
+    }));
+    return false;
+  };
+  void workspaceIdle(ids)
+    .then(() => {
+      forgetLostSkipped(ids); // 기다린 사이 끝난 포기한 준비가 남긴 것까지
+      return Promise.all(ids.map((id) => saving.get(id)));
+    })
+    .then(() =>
+      Promise.all([
+        deleteChats(ids).then(() => true, warn("store.deleteFailed")),
+        workspaceRemove(ids).then(() => true, warn("store.wsRemoveFailed")),
+      ]),
+    )
+    .then((done) => {
+      if (done.every(Boolean)) useApp.setState((s) => ({ chatTrash: s.chatTrash.filter((x) => !ids.includes(x)) }));
+    });
 }
 
 const chatBusy = (c: Pick<ChatSession, "conversations"> | undefined) =>
@@ -518,6 +806,28 @@ export function isEnabled(s: Pick<AppState, "settings" | "statuses">, def: Agent
 }
 
 /**
+ * 서로 검토에 기본으로 참여할 에이전트 — 그 라운드에 끝난 답변이 있고, 켜져 있고, 설치돼 있고, 지금 응답 중이 아닌
+ * 에이전트 (라운드에 보낸 순서). 2개 이상이면 crossReview(roundId) 를 보낼 수 있다.
+ */
+export function reviewCandidates(
+  s: Pick<AppState, "rounds" | "conversations" | "settings" | "statuses">,
+  roundId: string,
+): string[] {
+  const round = s.rounds.find((r) => r.id === roundId);
+  if (!round) return [];
+  return round.agentIds.filter((id) => {
+    const def = findAgent(s.settings.custom, id);
+    return (
+      !!def &&
+      isEnabled(s, def) &&
+      s.statuses[id]?.installed !== false &&
+      !isBusy(convOf(s.conversations, id)) &&
+      isFinished(roundTurn(s.conversations[id], roundId))
+    );
+  });
+}
+
+/**
  * 세션 이어가기가 안 될 때(세션 없음·유실·폴더 변경) 이전 문답을 프롬프트 앞에 붙인다.
  * maxChars 가 있으면(명령줄 인자로 받는 에이전트) 오래된 문답부터 빼고, 그래도 넘으면 남은 답을 잘라 맞춘다.
  * measure: 그 길이를 재는 방법 — 보낼 때 붙는 머리말·명령줄 이스케이프까지 센다 (preparePrompt 참고).
@@ -564,18 +874,111 @@ function worstPreamble(s: Pick<AppState, "projects" | "activeProject">, def: Age
   return dirsPreamble(splitDirsForFlag(def.addDirFlag, extraDirs).other);
 }
 
+/**
+ * 이번 질문에 이어 갈 CLI 세션. 이어 가기를 못 하는 에이전트이거나, 세션이 만들어질 때와 작업 폴더 분리 여부가
+ * 달라졌으면(세션은 폴더에 묶인다) null — 그때는 앞선 문답을 붙여 새로 시작한다.
+ */
+export function resumableSession(
+  s: Pick<AppState, "conversations" | "projects" | "activeProject">,
+  def: AgentDef,
+): string | null {
+  const conv = convOf(s.conversations, def.id);
+  if (!def.resume || !conv.sessionId) return null;
+  return !!conv.isolated === isolating(s) ? conv.sessionId : null;
+}
+
 /** 이 에이전트에게 보낼 때의 길이 제한과, 그 제한과 견줄 길이를 재는 방법 (머리말·명령줄 이스케이프 포함). */
 export function promptRoom(
   s: Pick<AppState, "conversations" | "platform" | "projects" | "activeProject">,
   def: AgentDef,
+  /** true 면 세션이 있어도 없는 것으로 (새 세션으로 보낼 때의 길이). */
+  fresh = false,
 ) {
-  const sessionId = def.resume ? convOf(s.conversations, def.id).sessionId : null;
+  const sessionId = fresh ? null : resumableSession(s, def);
   const pre = worstPreamble(s, def, sessionId);
   return {
     sessionId,
     limit: promptLimit(def, s.platform),
     measure: (text: string) => promptCost(pre + text, s.platform),
   };
+}
+
+/** 합쳐 정리하기·서로 검토 프롬프트를 만들 때 보는 상태. */
+type PromptState = Pick<AppState, "conversations" | "platform" | "projects" | "activeProject" | "rounds" | "settings">;
+
+/** 합쳐 정리하기의 재료: 받는 에이전트의 그 라운드 답(끝났으면)과 고른 다른 에이전트들의 끝난 답 (고른 순서). */
+function synthesisParts(s: PromptState, agentId: string, roundId: string, sourceIds: string[]) {
+  const mine = roundTurn(s.conversations[agentId], roundId);
+  const sources = [...new Set(sourceIds)]
+    .filter((id) => id !== agentId)
+    .flatMap((id) => {
+      const t = roundTurn(s.conversations[id], roundId);
+      const d = findAgent(s.settings.custom, id);
+      return d && isFinished(t) ? [{ id, name: d.name, text: t.text }] : [];
+    });
+  return { mine: isFinished(mine) ? mine : undefined, sources };
+}
+
+/**
+ * 합쳐 정리하기 프롬프트 — 길이 제한 안에 들게 몫을 맞춘다 (그래도 넘치면 ask 가 길이 초과로 알린다).
+ * embed: 자기 답을 직접 넣고 세션 없이 보낼 때의 길이로 잰다. 아니면 자기 답은 세션(CLI)이 기억한다.
+ */
+function synthesisText(
+  s: PromptState,
+  def: AgentDef,
+  round: Round,
+  parts: ReturnType<typeof synthesisParts>,
+  embed: boolean,
+) {
+  const { limit, measure } = promptRoom(s, def, embed);
+  const own = embed && parts.mine ? { name: def.name, text: parts.mine.text } : undefined;
+  const answers = parts.sources.map(({ name, text }) => ({ name, text }));
+  return fitPrompt(
+    (room) =>
+      buildSynthesisPrompt({ question: round.prompt, answers, includeOwn: !!parts.mine, own, ...synthesisBudget(room) }),
+    limit,
+    measure,
+  );
+}
+
+/** 서로 검토의 재료: 참여 에이전트들의 그 라운드 끝난 답 중 자기 것과 나머지 (참여 순서). */
+function reviewParts(s: PromptState, agentId: string, roundId: string, peers: string[]) {
+  const pool = peers.flatMap((id) => {
+    const d = findAgent(s.settings.custom, id);
+    const t = roundTurn(s.conversations[id], roundId);
+    return d && isFinished(t) ? [{ id, name: d.name, text: t.text }] : [];
+  });
+  return { mine: pool.find((p) => p.id === agentId), others: pool.filter((p) => p.id !== agentId) };
+}
+
+/** 서로 검토 프롬프트 — embed 는 합쳐 정리하기(synthesisText)와 같다. */
+function reviewText(s: PromptState, def: AgentDef, round: Round, parts: ReturnType<typeof reviewParts>, embed: boolean) {
+  const { limit, measure } = promptRoom(s, def, embed);
+  // 서로 검토 라운드를 다시 검토하면 그 라운드가 담아 둔 원래 질문을 쓴다 (prompt 는 표시말).
+  const question = round.question ?? round.prompt;
+  const own = embed && parts.mine ? { name: def.name, text: parts.mine.text } : undefined;
+  const answers = parts.others.map(({ name, text }) => ({ name, text }));
+  return fitPrompt(
+    (room) => buildReviewPrompt({ question, answers, includeOwn: !!parts.mine, own, ...synthesisBudget(room) }),
+    limit,
+    measure,
+  );
+}
+
+/**
+ * 재료(FreshRecipe)로 자기 답을 직접 담은 프롬프트를 지금 대화에서 다시 만든다. 라운드가 빠졌거나(오래돼 잘림) 자기
+ * 답·다른 답이 없어 만들 수 없으면 undefined — 그때는 처음 만든 프롬프트를 그대로 보낸다.
+ */
+function freshPrompt(s: PromptState, agentId: string, recipe: FreshRecipe): string | undefined {
+  const def = findAgent(s.settings.custom, agentId);
+  const round = s.rounds.find((r) => r.id === recipe.round);
+  if (!def || !round) return undefined;
+  if (recipe.kind === "synthesis") {
+    const parts = synthesisParts(s, agentId, round.id, recipe.sources);
+    return parts.mine && parts.sources.length ? synthesisText(s, def, round, parts, true) : undefined;
+  }
+  const parts = reviewParts(s, agentId, round.id, recipe.peers);
+  return parts.mine && parts.others.length ? reviewText(s, def, round, parts, true) : undefined;
 }
 
 /**
@@ -628,6 +1031,7 @@ export function applyEvent(t: Turn, ev: ParsedEvent): Turn {
     case "warning":
       return t.warnings.includes(ev.message) ? t : { ...t, warnings: [...t.warnings, ev.message] };
     case "error":
+      // 같은 오류를 잇달아 두 번 알리는 CLI 는 파서가 한 번만 낸다 (createParser).
       return {
         ...t,
         error: t.error ? `${t.error}\n${ev.message}` : ev.message,
@@ -761,6 +1165,37 @@ export const useApp = create<AppState>()(
         }
       };
 
+      /** 앱을 켤 때: 지난번에 못 지운 대화를 정리하고, 마지막으로 열려 있던 대화를 파일에서 읽어 연다 (restoreChat). */
+      const restoreActive = async () => {
+        // 지난번에 지우지 못한 대화 파일 — 한 번만 조용히 다시 지운다 (실패해도 매번 알리지 않게 휴지통은 비운다).
+        const { chatTrash, chats } = get();
+        if (chatTrash.length) {
+          const stale = chatTrash.filter((id) => !chats.some((c) => c.id === id));
+          set({ chatTrash: [] });
+          if (stale.length) {
+            void deleteChats(stale).catch(() => {});
+            void workspaceRemove(stale).catch(() => {});
+          }
+        }
+        let s = get();
+        if (!s.activeChat) return;
+        let meta = s.chats.find((c) => c.id === s.activeChat);
+        if (meta?.projectId === "" && s.activeProject) {
+          set((st) => ({ chats: adoptOrphans(st.chats, st.activeProject!) }));
+          s = get();
+          meta = s.chats.find((c) => c.id === s.activeChat);
+        }
+        const project = meta && s.projects.find((p) => p.id === meta.projectId);
+        if (!meta || !project) {
+          set({ activeChat: null });
+          return;
+        }
+        if (Object.values(s.conversations).some((c) => c.turns.length)) return; // 이미 대화가 열려 있다
+        // 열려 있던 대화가 다른 프로젝트 것이면 그 프로젝트로 연다 (버리지 않는다).
+        set({ chatLoading: true, activeProject: project.id, cwd: project.dirs[0] });
+        await loadInto(meta.id);
+      };
+
       /**
        * 대화 하나의 에이전트별 대화를 고친다 — 열려 있으면 화면 상태, 다른 곳으로 옮겼으면 메모리 사본.
        * (응답 중인 대화는 메모리 사본을 비우지 않으므로 답변이 사라지지 않는다.)
@@ -804,6 +1239,21 @@ export const useApp = create<AppState>()(
           asks: countAsk ? 1 : 0,
         };
         set((st) => ({ chats: [...st.chats, meta], activeChat: meta.id }));
+      };
+
+      /**
+       * 복사가 끝난 첨부를 전송창에 넣는다. 기다리는 사이 다른 첨부로 자리가 찼으면 넘치는 사본은 지우고 알린다.
+       */
+      const addAttachments = (files: Attachment[]) => {
+        if (!files.length) return;
+        const room = Math.max(0, MAX_ATTACHMENTS - get().attachments.length);
+        const keep = files.slice(0, room);
+        const extra = files.slice(room);
+        if (keep.length) set((st) => ({ attachments: [...st.attachments, ...keep] }));
+        if (extra.length) {
+          toast(set, tn("attach.tooMany", extra.length, { max: MAX_ATTACHMENTS }), "danger");
+          void discardAttachments(extra.map((f) => f.path)).catch(() => {});
+        }
       };
 
       /** 설치 대화상자를 닫고 백그라운드로 돌린 경우에만 알린다. */
@@ -901,6 +1351,7 @@ export const useApp = create<AppState>()(
         draft: "",
         panelDrafts: {},
         updating: false,
+        attachments: [],
         setPanelDraft: (id, v) => set((s) => ({ panelDrafts: { ...s.panelDrafts, [id]: v } })),
 
         setDraft: (draft) => set({ draft }),
@@ -1043,7 +1494,7 @@ export const useApp = create<AppState>()(
           }
           const dirs = p.dirs.filter((d) => !samePath(d, dir));
           set((st) => ({
-            projects: st.projects.map((x) => (x.id === id ? { ...x, dirs } : x)),
+            projects: st.projects.map((x) => (x.id !== id ? x : rootChanges ? withRoot(x, dirs) : { ...x, dirs })),
             ...(rootChanges ? rootChanged(st, id, dirs[0]) : {}),
           }));
         },
@@ -1058,7 +1509,7 @@ export const useApp = create<AppState>()(
           }
           const dirs = mergeDirs([dir], p.dirs);
           set((st) => ({
-            projects: st.projects.map((x) => (x.id === id ? { ...x, dirs } : x)),
+            projects: st.projects.map((x) => (x.id === id ? withRoot(x, dirs) : x)),
             ...rootChanged(st, id, dirs[0]),
           }));
         },
@@ -1095,6 +1546,18 @@ export const useApp = create<AppState>()(
             };
           });
           removeChatFiles(gone);
+        },
+
+        setIsolation: (id, on) => {
+          const s = get();
+          const p = s.projects.find((x) => x.id === id);
+          if (!p || !!p.isolate === on) return;
+          // 응답 중인 에이전트는 이미 정해진 폴더에서 돌고 있다 — 도중에 바꾸면 세션·바뀐 내용 확인이 엇갈린다.
+          if (projectRunning(s, id)) {
+            toast(set, tr("store.busyIsolate"), "danger");
+            return;
+          }
+          set((st) => ({ projects: st.projects.map((x) => (x.id === id ? { ...x, isolate: on } : x)) }));
         },
 
         newChat: () => {
@@ -1146,30 +1609,13 @@ export const useApp = create<AppState>()(
         },
 
         restoreChat: async () => {
-          // 지난번에 지우지 못한 대화 파일 — 한 번만 조용히 다시 지운다 (실패해도 매번 알리지 않게 휴지통은 비운다).
-          const { chatTrash, chats } = get();
-          if (chatTrash.length) {
-            const stale = chatTrash.filter((id) => !chats.some((c) => c.id === id));
-            set({ chatTrash: [] });
-            if (stale.length) void deleteChats(stale).catch(() => {});
-          }
-          let s = get();
-          if (!s.activeChat) return;
-          let meta = s.chats.find((c) => c.id === s.activeChat);
-          if (meta?.projectId === "" && s.activeProject) {
-            set((st) => ({ chats: adoptOrphans(st.chats, st.activeProject!) }));
-            s = get();
-            meta = s.chats.find((c) => c.id === s.activeChat);
-          }
-          const project = meta && s.projects.find((p) => p.id === meta.projectId);
-          if (!meta || !project) {
-            set({ activeChat: null });
-            return;
-          }
-          if (Object.values(s.conversations).some((c) => c.turns.length)) return; // 이미 대화가 열려 있다
-          // 열려 있던 대화가 다른 프로젝트 것이면 그 프로젝트로 연다 (버리지 않는다).
-          set({ chatLoading: true, activeProject: project.id, cwd: project.dirs[0] });
-          await loadInto(meta.id);
+          await restoreActive();
+          // 앱을 켠 뒤 한 번, 대화를 불러온 다음: 어느 대화에서도 쓰지 않는 첨부 사본을 지운다 — 오래돼 잘려 나간 턴의
+          // 첨부, 대화 파일을 지운 뒤 앱이 꺼져 남은 첨부. 메모리에만 있는 첨부는 남기라고 알린다 (파일에 적힌 것은
+          // 백엔드가 읽어 남긴다). 못 해도 다음에 켤 때 다시 한다.
+          if (attachmentsSwept) return;
+          attachmentsSwept = true;
+          void attachmentsSweep(attachmentsInMemory(get())).catch((err) => console.warn("attachments_sweep", err));
         },
 
         flushChats: async () => {
@@ -1186,6 +1632,8 @@ export const useApp = create<AppState>()(
           set((s) => ({ settings: { ...s.settings, language } }));
           setLocale(resolveLanguage(language));
         },
+
+        setNotify: (notify) => set((s) => ({ settings: { ...s.settings, notify } })),
 
         setAgentPrefs: (id, patch) => {
           if (patch.enabled === false && agentRunningAnywhere(get(), id)) {
@@ -1255,6 +1703,12 @@ export const useApp = create<AppState>()(
 
         broadcast: (prompt) => {
           const s = get();
+          // 첨부만으로는 보내지 않는다 — 무엇을 하라는지 알 수 없다.
+          if (!prompt.trim()) {
+            if (s.attachments.length) toast(set, tr("attach.needText"), "danger");
+            return false;
+          }
+          const attachments = s.attachments.length ? s.attachments : undefined;
           const targets = s.selected.filter((id) => {
             const def = findAgent(s.settings.custom, id);
             return (
@@ -1271,8 +1725,9 @@ export const useApp = create<AppState>()(
             return false;
           }
           // 보낼 수 없는 에이전트(길이 초과)는 빼고 알린다. 아무에게도 못 보내면 대화도 질문 기록도 만들지 않는다.
+          // 첨부 목록 머리말도 프롬프트에 붙으므로 함께 잰다 (ask 와 같은 잣대).
           const ready = targets.filter((id) => {
-            const check = preparePrompt(s, findAgent(s.settings.custom, id)!, prompt);
+            const check = preparePrompt(s, findAgent(s.settings.custom, id)!, attachmentsPreamble(attachments) + prompt);
             if (!check.ok) toast(set, check.error, "danger");
             return check.ok;
           });
@@ -1285,9 +1740,11 @@ export const useApp = create<AppState>()(
             prompt,
             agentIds: ready,
             startedAt: Date.now(),
+            ...(attachments ? { attachments } : {}),
           };
-          set({ rounds: [...keepRounds(s.rounds), round], roundSeq: seq });
-          for (const id of ready) void get().ask(id, prompt, round.id);
+          // 보냈으니 전송창의 첨부를 비운다 (사본 파일은 턴이 쓰므로 지우지 않는다).
+          set({ rounds: [...keepRounds(s.rounds), round], roundSeq: seq, ...(attachments ? { attachments: [] } : {}) });
+          for (const id of ready) void get().ask(id, prompt, round.id, attachments ? { attachments } : undefined);
           return true;
         },
 
@@ -1304,22 +1761,46 @@ export const useApp = create<AppState>()(
             toast(set, tr("store.updating"), "danger");
             return false;
           }
-          const sent = preparePrompt(s, def, prompt, opts?.history !== false);
-          if (!sent.ok) {
-            toast(set, sent.error, "danger");
+          // 첨부는 경로 목록을 질문 앞에 붙여 알린다 — 길이 검사(preparePrompt)에도 넣는다.
+          const attachments = opts?.attachments?.length ? opts.attachments : undefined;
+          const fullPrompt = attachmentsPreamble(attachments) + prompt;
+          // 세션에 기대 만든 프롬프트인데 보낼 때 이미 그 세션이 없으면(다시 보내기 등) 자기 답을 직접 담은 쪽을 다시
+          // 만들어 처음부터 이전 문답 없이 보낸다 (다시 만들 수 없으면 prompt 그대로). 세션 기준으로 길이를 맞춘
+          // 처음 프롬프트는 세션 없이는 머리말이 붙어 길이 검사에 걸릴 수 있으므로, 그것을 재기 전에 정한다.
+          const fresh = opts?.fresh;
+          const freshNow = fresh && resumableSession(s, def) === null ? freshPrompt(s, agentId, fresh) : undefined;
+          const history = freshNow === undefined && opts?.history !== false;
+          const first =
+            freshNow === undefined
+              ? preparePrompt(s, def, fullPrompt, history)
+              : preparePrompt(s, def, attachmentsPreamble(attachments) + freshNow, false);
+          if (!first.ok) {
+            toast(set, first.error, "danger");
             return false;
           }
-          const { sessionId } = sent;
+          /** 보낼 프롬프트와 이어 갈 세션 — 실행 직전에 분리할 수 없다고 알게 되면 다시 정한다 (run 참고). */
+          let sent = first;
           const prefs = s.settings.agents[agentId] ?? {};
+          // 작업 폴더 분리: 이 대화·에이전트의 worktree 를 준비해 그 폴더에서 실행한다. 분리할 수 없다고 알려진 폴더는
+          // 이제 분리할 수 있는지만 다시 본다 (못 하면 그때마다 턴에 경고). split 은 세션·프롬프트를 정할 때(preparePrompt)
+          // 따른 분리 여부다.
+          const isolate = !!s.projects.find((p) => p.id === s.activeProject)?.isolate && !!s.cwd;
+          const split = isolating(s);
 
-          // 동시 질문(라운드)은 broadcast 가 이미 한 번으로 셌다. 목록에는 긴 프롬프트 대신 표시말을 적는다.
+          // 동시 질문(라운드)은 broadcast 가 이미 한 번으로 셌다. 목록에는 긴 프롬프트 대신 라운드의 질문(서로 검토면
+          // 그 표시말)이나 턴의 표시말을 적는다.
           const label = opts?.label?.trim() || undefined;
-          touchChat(label ?? prompt, !roundId);
+          const roundPrompt = roundId ? s.rounds.find((r) => r.id === roundId)?.prompt : undefined;
+          touchChat(roundPrompt ?? label ?? prompt, !roundId);
           // 이 턴이 속한 대화 — 사용자가 다른 대화·프로젝트로 옮겨도 답변은 여기로 간다.
           const chatId = get().activeChat;
           const save = () => {
             if (chatId) void persistChat(chatId);
           };
+          /** 이 턴을 실제로 worktree 에서 실행했는지 — 새 세션이 오면 그 세션의 분리 여부로 적는다. */
+          let ranIsolated = false;
+          /** 준비한 worktree — 턴이 끝나면 바뀐 내용을 확인한다 (한 번만). */
+          let workspace: TurnWorkspace | undefined;
           // 긴 응답은 출력이 오는 동안에도 10초마다 저장한다 — 앱이 비정상 종료돼도 받은 만큼 남게.
           let savedAt = Date.now();
           const saveNow = () => {
@@ -1332,7 +1813,7 @@ export const useApp = create<AppState>()(
             agentId,
             roundId,
             roundSeq: roundId ? s.rounds.find((r) => r.id === roundId)?.seq : undefined,
-            prompt,
+            prompt: freshNow ?? prompt,
             ...(label ? { label } : {}),
             text: "",
             activities: [],
@@ -1342,17 +1823,81 @@ export const useApp = create<AppState>()(
             status: "running",
             startedAt: Date.now(),
             usedHistoryFallback: sent.used,
+            ...(history ? {} : { noHistory: true }),
+            // 세션을 이어 가는 프롬프트로 보냈으면, 다시 보낼 때 세션이 없어졌을 경우를 위해 남겨 둔다 (retry).
+            ...(fresh && freshNow === undefined ? { fresh } : {}),
+            ...(attachments ? { attachments } : {}),
           };
           patchChat(chatId, (convs) => patchConv(convs, agentId, (c) => ({ ...c, turns: [...c.turns, turn] })));
           save(); // 앱이 갑자기 닫혀도 질문은 남게
 
+          // 프로세스를 띄우기 전의 기다림(worktree 준비 등)은 중지를 누르면 바로 끝낸다 — 늦게 온 결과는 버린다.
+          // 이미 눌렀으면(halted) 백엔드를 부르지도 않는다. 둘 다 이미 끝났으면 race 는 앞쪽을 고르니 중지를 앞에 둔다.
+          let halted = false;
+          let stopNow!: () => void;
+          const stopped = new Promise<typeof STOPPED>(
+            (resolve) =>
+              (stopNow = () => {
+                halted = true;
+                resolve(STOPPED);
+              }),
+          );
+          stopWaiting.set(turn.id, stopNow);
+          const untilStopped = <T>(job: Promise<T>) => Promise.race([stopped, job]);
+
           const patch = (fn: (t: Turn) => Turn) =>
             patchChat(chatId, (convs) => updateTurn(convs, agentId, turn.id, fn));
+          const warn = (text: string) => patch((t) => ({ ...t, warnings: [...t.warnings, text] }));
           const parse = createParser(def.parser);
+
+          /** worktree 에서 실행한 턴이 끝난 뒤(오류·중지 포함 — 고친 데까지는 진짜 변경이다) 바뀐 내용을 확인해 담는다. */
+          const captureWorkspace = async () => {
+            const ws = workspace;
+            if (!ws) return;
+            workspace = undefined;
+            let next: TurnWorkspace;
+            try {
+              const r = await workspaceCapture(ws.root, ws.base);
+              // 너무 커서 기록에서 빠진 새 파일은 있을 때만 담는다 (화면이 적용되지 않는다고 알린다).
+              next = { ...ws, head: r.head, files: r.files, ...(r.skipped?.length ? { skipped: r.skipped } : {}) };
+            } catch (err) {
+              const msg = String(err);
+              next = {
+                ...ws,
+                error: msg.includes("[gone]") ? tr("store.wsGone") : tr("store.wsCaptureFailed", { error: untag(msg) }),
+              };
+            }
+            patch((t) => ({ ...t, workspace: next }));
+            save();
+          };
+          /**
+           * 턴이 어떤 길로든 끝났을 때: 완료 알림을 따지고, 바뀐 내용을 확인한다. 확인은 captures 에 올려 두어 같은
+           * worktree 의 다음 준비·다시 맞추기·지우기가 끝나기를 기다리게 한다.
+           */
+          const ended = () => {
+            const st = get();
+            const session = !chatId || chatId === st.activeChat ? st : st.stash[chatId];
+            const done = session && convOf(session.conversations, agentId).turns.find((t) => t.id === turn.id);
+            if (session && done)
+              void notifyTurnEnd({
+                enabled: st.settings.notify !== false,
+                title: st.chats.find((c) => c.id === chatId)?.title,
+                session,
+                turn: done,
+                agentName: (id) => findAgent(st.settings.custom, id)?.name ?? id,
+              });
+            if (!workspace || !chatId) return;
+            const key = `${chatId}:${agentId}`;
+            const job: Promise<void> = captureWorkspace().finally(() => {
+              if (captures.get(key) === job) captures.delete(key);
+            });
+            captures.set(key, job);
+          };
 
           const onEvent = (e: RunEvent) => {
             switch (e.event) {
               case "started":
+                stopWaiting.delete(turn.id); // 이제부터 중지는 프로세스를 끝낸다 (cancelRun)
                 patch((t) => ({ ...t, command: e.data.command }));
                 // 프로세스 등록 직전에 눌린 중지는 백엔드가 몰랐을 수 있으니 여기서 한 번 더 보낸다.
                 if (cancelRequested.delete(turn.id)) void cancelRun(turn.id);
@@ -1377,7 +1922,11 @@ export const useApp = create<AppState>()(
                 patchChat(chatId, (convs) => {
                   let conversations = updateTurn(convs, agentId, turn.id, (t) => events.reduce(applyEvent, t));
                   if (session?.kind === "session" && def.resume) {
-                    conversations = patchConv(conversations, agentId, (c) => ({ ...c, sessionId: session.id }));
+                    conversations = patchConv(conversations, agentId, (c) => ({
+                      ...c,
+                      sessionId: session.id,
+                      isolated: ranIsolated,
+                    }));
                   }
                   return conversations;
                 });
@@ -1387,18 +1936,20 @@ export const useApp = create<AppState>()(
               case "exit":
                 // run_process 는 프로세스를 띄우자마자 반환하므로, 보류된 중지 표시는 여기(종료)에서 정리한다.
                 cancelRequested.delete(turn.id);
+                stopWaiting.delete(turn.id);
                 patchChat(chatId, (convs) => {
                   let conversations = updateTurn(convs, agentId, turn.id, (t) =>
                     finalizeTurn(t, e.data.code, e.data.cancelled),
                   );
                   const done = convOf(conversations, agentId).turns.find((t) => t.id === turn.id);
                   // 세션 이어가기 자체가 실패한 경우(본문 없음) 다음엔 새 세션 + 기록 첨부로 재시도되게 한다.
-                  if (done?.status === "error" && sessionId && !done.text.trim()) {
+                  if (done?.status === "error" && sent.sessionId && !done.text.trim()) {
                     conversations = patchConv(conversations, agentId, (c) => ({ ...c, sessionId: null }));
                   }
                   return conversations;
                 });
                 save();
+                ended();
                 break;
             }
           };
@@ -1408,13 +1959,105 @@ export const useApp = create<AppState>()(
           // 프로젝트 추가 폴더: 지원 CLI 는 플래그로, 아니면 새 세션 첫 질문 머리말로 알려 준다.
           const extraDirs = s.projects.find((p) => p.id === s.activeProject)?.dirs.slice(1) ?? [];
 
+          /** 프로세스를 띄우기 전에 끝난 턴 (중지·준비 실패). */
+          const stopEarly = (fn: (t: Turn) => Turn) => {
+            cancelRequested.delete(turn.id);
+            stopWaiting.delete(turn.id);
+            patch(fn);
+            save();
+            ended();
+          };
+          const stopCancelled = () => stopEarly((t) => finalizeTurn(t, null, true));
+
           const run = async () => {
             try {
-              // 사라졌거나 연결이 끊긴 추가 폴더는 빼고 알린다 (CLI 가 경로 오류로 실패하지 않게).
-              const live = extraDirs.length ? await existingDirs(extraDirs) : [];
+              // 사라졌거나 연결이 끊긴 추가 폴더는 빼고 알린다 (CLI 가 경로 오류로 실패하지 않게). 연결이 끊긴 드라이브는
+              // 확인이 오래 걸릴 수 있으니 이 기다림도 중지하면 바로 끝낸다.
+              const live = extraDirs.length ? await untilStopped(existingDirs(extraDirs)) : [];
+              if (live === STOPPED) return stopCancelled();
+              let cwd = s.cwd;
+              if (isolate && chatId && s.cwd && !split) {
+                // 보내기 전에 분리할 수 없다고 알던 폴더 — 세션·프롬프트를 원래 폴더 기준으로 정했으니 이번 턴은 원래
+                // 폴더에서 실행한다. worktree 는 만들지 않고(쓰지 않을 사본이 다음 턴에 낡은 채 이어지지 않게) 이제
+                // 분리할 수 있는지만 본다 (그 사이 git init 등).
+                const source = s.cwd;
+                if (halted) return stopCancelled();
+                const probe = await untilStopped(settled(workspaceProbe(source)));
+                if (probe === STOPPED) return stopCancelled();
+                if (!("error" in probe)) {
+                  markIsolateUnavailable(source, false);
+                  warn(tr("store.isolateLater"));
+                } else {
+                  // 여전히 분리할 수 없으면 알린다. 확인 자체가 실패했으면 알던 대로 둔다 — 원래 폴더에서 실행하는 데는
+                  // 지장이 없으니 턴을 실패시키지 않는다.
+                  const missing = gitMissing(probe.error);
+                  if (missing) warn(tr(missing));
+                }
+              } else if (isolate && chatId && s.cwd) {
+                const source = s.cwd;
+                // 앞 턴의 바뀐 내용 확인·이 대화의 다시 맞추기·적용이 끝난 뒤에 준비한다 — 이번 턴의 기준(base)이 그
+                // 결과 위에 서게.
+                if ((await untilStopped(workspaceIdle([chatId]))) === STOPPED || halted) return stopCancelled();
+                const preparing = workspacePrepare(source, chatId, agentId);
+                const prepared = await untilStopped(settled(preparing));
+                if (prepared === STOPPED) {
+                  // 결과는 버리지만 백엔드는 사본을 만들고 있다 — 끝날 때까지 기다리게 남긴다 (abandonPrepare).
+                  abandonPrepare(`${chatId}:${agentId}`, preparing);
+                  return stopCancelled();
+                }
+                if (!("error" in prepared)) {
+                  const info = prepared.value;
+                  markIsolateUnavailable(source, false);
+                  cwd = info.dir;
+                  ranIsolated = true;
+                  workspace = { source, root: info.root, base: info.head };
+                  const ws = workspace;
+                  patch((t) => ({ ...t, workspace: { ...ws, pending: true } }));
+                  if (info.carried) warn(tr("store.wsCarried"));
+                  // 중지로 버린 앞 준비가 새로 만든 사본을 이어 쓰면 백엔드는 옮기지 못한 파일을 다시 알리지 않는다 —
+                  // 그때 남겨 둔 목록을 이번에 한 번 알린다.
+                  const key = `${chatId}:${agentId}`;
+                  const skipped = copySkippedNote(info.skipped?.length ? info.skipped : lostSkipped.get(key));
+                  lostSkipped.delete(key);
+                  if (skipped) warn(skipped);
+                } else {
+                  const missing = gitMissing(prepared.error);
+                  if (!missing) {
+                    const error = tr("store.wsPrepareFailed", { error: untag(prepared.error) });
+                    stopEarly((t) => ({ ...t, status: "error", error, endedAt: Date.now() }));
+                    return;
+                  }
+                  // git 이 없거나 저장소가 아니면 분리하지 않고 원래 폴더에서 실행한다 (턴에 알린다).
+                  markIsolateUnavailable(source, true);
+                  warn(tr(missing));
+                  // 분리할 줄 알고 worktree 에 묶인 세션을 이어 가려던 턴 — 원래 폴더에서는 그 세션을 이어 갈 수 없으니
+                  // 원래 폴더 기준으로 세션·프롬프트를 다시 정한다 (새 세션). 세션이 기억할 자기 답에 기댄 프롬프트면
+                  // 자기 답을 직접 담은 쪽(opts.fresh)으로 바꿔 보낸다 — 앞선 문답 첨부로는 길이 제한에서 잘릴 수 있다.
+                  if (sent.sessionId) {
+                    const now = { ...s, projects: get().projects };
+                    const rebuilt = fresh ? freshPrompt(now, agentId, fresh) : undefined;
+                    const again =
+                      rebuilt !== undefined
+                        ? preparePrompt(now, def, attachmentsPreamble(attachments) + rebuilt, false)
+                        : preparePrompt(now, def, fullPrompt, history);
+                    if (!again.ok) {
+                      stopEarly((t) => ({ ...t, status: "error", error: again.error, endedAt: Date.now() }));
+                      return;
+                    }
+                    sent = again;
+                    patch((t) => {
+                      if (rebuilt === undefined) return { ...t, usedHistoryFallback: again.used };
+                      // 다시 보내기도 이 프롬프트로 (이제 자기 답을 담았으니 앞선 문답은 붙이지 않는다).
+                      const { fresh: _used, ...rest } = t;
+                      return { ...rest, usedHistoryFallback: again.used, prompt: rebuilt, noHistory: true };
+                    });
+                  }
+                }
+              }
+              // 첨부 폴더를 추가 폴더로 받는 CLI 에 넘긴다 — 샌드박스(작업 폴더 밖 읽기 제한) 안에서도 첨부를 읽게.
+              const attachRoot = attachments && def.addDirFlag ? await attachmentsDir().catch(() => null) : null;
               if (cancelRequested.delete(turn.id)) {
-                patch((t) => finalizeTurn(t, null, true));
-                save();
+                stopEarly((t) => finalizeTurn(t, null, true));
                 return;
               }
               const missing = extraDirs.filter((d) => !live.includes(d));
@@ -1423,10 +2066,12 @@ export const useApp = create<AppState>()(
                 patch((t) => ({ ...t, warnings: [...t.warnings, note] }));
               }
               const { flagged, other } = splitDirsForFlag(def.addDirFlag, live);
+              const attachDirs = attachRoot ? splitDirsForFlag(def.addDirFlag, [attachRoot]).flagged : [];
               const built = def.build({
-                prompt: other.length && !sessionId ? dirsPreamble(other) + sent.prompt : sent.prompt,
-                addDirs: flagged,
-                sessionId,
+                prompt: other.length && !sent.sessionId ? dirsPreamble(other) + sent.prompt : sent.prompt,
+                addDirs: [...flagged, ...attachDirs],
+                images: imagePaths(attachments),
+                sessionId: sent.sessionId,
                 model: prefs.model?.trim() || null,
                 permission: s.settings.permission,
                 extraArgs: splitArgs(prefs.extraArgs ?? ""),
@@ -1439,20 +2084,18 @@ export const useApp = create<AppState>()(
                   exePath: prefs.path?.trim() || null,
                   args: built.args,
                   stdin: built.stdin,
-                  cwd: s.cwd,
+                  cwd,
                   envKeys,
                 },
                 onEvent,
               );
             } catch (err) {
-              cancelRequested.delete(turn.id);
-              patch((t) => ({
+              stopEarly((t) => ({
                 ...t,
                 status: "error",
                 error: String(err),
                 endedAt: Date.now(),
               }));
-              save();
             }
           };
           return run();
@@ -1461,8 +2104,8 @@ export const useApp = create<AppState>()(
         cancel: (id) => {
           const last = convOf(get().conversations, id).turns.at(-1);
           if (last?.status !== "running") return;
-          // 프로세스가 뜨기 전(추가 폴더 확인 중)에 누른 중지도 놓치지 않게 표시해 둔다.
-          if (!last.command) cancelRequested.add(last.id);
+          // 프로세스가 뜨기 전(추가 폴더 확인·worktree 준비 중)에 누른 중지도 놓치지 않게 표시하고 기다림을 끝낸다.
+          if (!last.command) requestEarlyStop(last.id);
           void cancelRun(last.id);
         },
 
@@ -1476,7 +2119,7 @@ export const useApp = create<AppState>()(
             for (const c of Object.values(convs)) {
               const last = c.turns.at(-1);
               if (last?.status !== "running") continue;
-              if (!last.command) cancelRequested.add(last.id);
+              if (!last.command) requestEarlyStop(last.id);
               void cancelRun(last.id);
             }
         },
@@ -1515,50 +2158,233 @@ export const useApp = create<AppState>()(
             return false;
           }
           // 받는 에이전트도 이미 답했는지 — 그 답도 견줄 거리다.
-          const mine = roundTurn(s.conversations[agentId], roundId);
-          const own = isFinished(mine);
-          const sources = [...new Set(sourceIds)]
-            .filter((id) => id !== agentId)
-            .flatMap((id) => {
-              const t = roundTurn(s.conversations[id], roundId);
-              const d = findAgent(s.settings.custom, id);
-              return d && isFinished(t) ? [{ name: d.name, text: t.text }] : [];
-            });
-          if (!sources.length || sources.length + (own ? 1 : 0) < 2) {
+          const parts = synthesisParts(s, agentId, roundId, sourceIds);
+          const own = !!parts.mine;
+          if (!parts.sources.length || parts.sources.length + (own ? 1 : 0) < 2) {
             toast(set, tr("store.synthNeed"), "danger");
             return false;
           }
-          // 세션을 이어 가면 자기 답은 CLI 가 기억하고, 세션이 없어도 길이 제한이 없으면 앞선 문답 첨부로 전해진다.
-          // 길이 제한이 있는데 세션이 없으면 첨부한 기록이 잘려 자기 답이 빠지거나 일부만 간다 — 그때는 자기 답도
-          // 다른 답변과 같은 몫 나누기로 프롬프트에 직접 넣고, 이전 문답은 붙이지 않는다.
-          const { sessionId, limit, measure } = promptRoom(s, def);
-          const ownAnswer = own && !sessionId && limit !== null ? { name: def.name, text: mine.text } : undefined;
-          const build = (room: number | null) =>
-            buildSynthesisPrompt({
-              question: round.prompt,
-              answers: sources,
-              includeOwn: own,
-              own: ownAnswer,
-              ...synthesisBudget(room),
-            });
-          let prompt = build(limit);
-          // 몫은 글자 수로 나눴다 — 이스케이프로 길어지는 글자(따옴표·%)가 많아 넘치면 넘친 만큼 몫을 줄여 다시 만든다.
-          // 그래도 넘치면 ask 가 길이 초과로 알린다.
-          if (limit !== null)
-            for (let room = limit, i = 0; i < 8; i++) {
-              const over = measure(prompt) - limit;
-              if (over <= 0) break;
-              room = Math.max(0, room - Math.ceil(over * 1.25));
-              prompt = build(room);
-            }
+          // 세션을 이어 가면 자기 답은 CLI 가 기억한다. 세션이 없으면 앞선 문답 첨부에 기댈 수 없다 — 최근 몇 턴만
+          // 붙으니 오래된 라운드의 답은 조용히 빠지고, 길이 제한이 있으면 잘린다. 그때는 자기 답도 다른 답변과 같은
+          // 몫 나누기로 프롬프트에 직접 넣고, 이전 문답은 붙이지 않는다.
+          const { sessionId } = promptRoom(s, def);
+          const embed = own && !sessionId;
+          const prompt = synthesisText(s, def, round, parts, embed);
           const sent = get().ask(agentId, prompt, undefined, {
             label: synthesisLabel(
-              sources.map((x) => x.name),
+              parts.sources.map((x) => x.name),
               own,
             ),
-            ...(ownAnswer ? { history: false } : {}),
+            ...(embed ? { history: false } : {}),
+            // 세션에 기댄 프롬프트면, 세션을 못 쓰게 될 때 자기 답을 직접 담은 쪽을 다시 만들 재료도 넘긴다.
+            ...(own && sessionId
+              ? { fresh: { kind: "synthesis" as const, round: roundId, sources: parts.sources.map((x) => x.id) } }
+              : {}),
           });
           return sent !== false;
+        },
+
+        crossReview: (roundId, agentIds) => {
+          const s = get();
+          const round = s.rounds.find((r) => r.id === roundId);
+          if (!round) return false;
+          if (s.chatLoading) {
+            toast(set, tr("store.loading"), "danger");
+            return false;
+          }
+          if (s.updating) {
+            toast(set, tr("store.updating"), "danger");
+            return false;
+          }
+          const ids = agentIds ? [...new Set(agentIds)] : reviewCandidates(s, roundId);
+          // 검토 거리: 참여 에이전트들의 그 라운드 끝난 답변 (보낸 순서). 참여 에이전트는 자기 것을 뺀 나머지를 검토한다.
+          const pool = reviewParts(s, "", roundId, ids).others; // 빼는 에이전트 없이 전부
+          if (pool.length < 2) {
+            toast(set, tr("store.reviewNeed"), "danger");
+            return false;
+          }
+          // 검토를 맡을 수 있는 에이전트 — 끝난 답이 2개 이상이니 누구든 자기 것 말고 하나 이상은 본다.
+          const reviewers = ids.filter((id) => {
+            const d = findAgent(s.settings.custom, id);
+            if (!d || !isEnabled(s, d) || s.statuses[id]?.installed === false) return false;
+            if (isBusy(convOf(s.conversations, id))) {
+              toast(set, tr("store.agentBusy", { name: d.name }), "danger");
+              return false;
+            }
+            return true;
+          });
+          if (!reviewers.length) {
+            toast(set, tr("store.reviewNobody"), "danger");
+            return false;
+          }
+          // 보낼 프롬프트를 모두 만들어 길이를 먼저 따진다 — 못 보내는 에이전트(길이 초과)는 빼고 알린다 (broadcast 처럼).
+          const plans = reviewers.flatMap((id) => {
+            const def = findAgent(s.settings.custom, id)!;
+            const parts = reviewParts(s, id, roundId, ids);
+            // 자기 답을 전하는 방법은 합쳐 정리하기와 같다: 세션이 없으면 프롬프트에 직접 넣는다.
+            const { sessionId } = promptRoom(s, def);
+            const own = !!parts.mine && !sessionId;
+            const prompt = reviewText(s, def, round, parts, own);
+            // 세션에 기댄 프롬프트면, 세션을 못 쓰게 될 때 자기 답을 직접 담은 쪽을 다시 만들 재료도 넘긴다.
+            const fresh: FreshRecipe | undefined =
+              parts.mine && sessionId ? { kind: "review", round: roundId, peers: ids } : undefined;
+            const check = preparePrompt(s, def, prompt, !own);
+            if (!check.ok) {
+              toast(set, check.error, "danger");
+              return [];
+            }
+            const label = reviewLabel(
+              round.seq,
+              parts.others.map((o) => o.name),
+              !!parts.mine,
+            );
+            return [{ id, prompt, label, own, fresh }];
+          });
+          if (!plans.length) return false;
+          const title = reviewRoundLabel(round.seq);
+          touchChat(title, true);
+          const seq = s.roundSeq + 1;
+          const review: Round = {
+            id: newId(),
+            seq,
+            prompt: title,
+            agentIds: plans.map((p) => p.id),
+            startedAt: Date.now(),
+            kind: "review",
+            source: round.id,
+            // 이 라운드를 다시 검토할 때 쓸 원래 질문 (prompt 는 표시말)
+            question: round.question ?? round.prompt,
+          };
+          set((st) => ({ rounds: [...keepRounds(st.rounds), review], roundSeq: seq }));
+          for (const p of plans)
+            void get().ask(p.id, p.prompt, review.id, {
+              label: p.label,
+              ...(p.own ? { history: false } : {}),
+              ...(p.fresh !== undefined ? { fresh: p.fresh } : {}),
+            });
+          return true;
+        },
+
+        loadWorkspaceDiff: async (agentId, turnId) => {
+          const ws = convOf(get().conversations, agentId).turns.find((t) => t.id === turnId)?.workspace;
+          if (ws?.pending) throw new Error(tr("store.wsPending"));
+          if (!ws?.head) throw new Error(ws?.error ?? tr("store.wsNothing"));
+          if (ws.files && !ws.files.length) return { text: "", truncated: false };
+          return workspaceDiff(ws.root, ws.base, ws.head);
+        },
+
+        applyWorkspace: async (agentId, turnId) => {
+          const s = get();
+          const chatId = s.activeChat;
+          const ws = convOf(s.conversations, agentId).turns.find((t) => t.id === turnId)?.workspace;
+          if (!ws || applying.has(turnId)) return false;
+          if (ws.pending) {
+            toast(set, tr("store.wsPending"), "danger");
+            return false;
+          }
+          // 같은 변경을 두 번 적용하면 이미 들어간 내용 위에 다시 덮어쓰거나 충돌한다.
+          if (ws.appliedAt) {
+            toast(set, tr("store.wsAlreadyApplied"), "danger");
+            return false;
+          }
+          if (!ws.head || !ws.files?.length) {
+            toast(set, tr("store.wsNothing"), "danger");
+            return false;
+          }
+          const name = findAgent(s.settings.custom, agentId)?.name ?? agentId;
+          // 적용하는 동안 다른 대화로 옮겨도 이 대화의 메모리 사본은 남는다 (persistChat) — 적용 시각을 그 사본에 담는다.
+          // 이 대화를 지우면 적용이 끝난 뒤에 worktree 를 지운다 (workspaceIdle).
+          const job = workspaceApply(ws.source, ws.root, ws.base, ws.head);
+          applying.set(turnId, { chatId: chatId ?? "", job });
+          try {
+            await job;
+          } catch (err) {
+            toast(set, tr("store.wsApplyFailed", { error: untag(String(err)) }), "danger");
+            return false;
+          } finally {
+            applying.delete(turnId);
+          }
+          const appliedAt = Date.now();
+          patchChat(chatId, (convs) =>
+            updateTurn(convs, agentId, turnId, (t) => (t.workspace ? { ...t, workspace: { ...t.workspace, appliedAt } } : t)),
+          );
+          if (chatId) void persistChat(chatId);
+          toast(set, tn("store.wsApplied", ws.files.length, { name }), "ok");
+          return true;
+        },
+
+        syncWorkspaces: async () => {
+          const s = get();
+          const chatId = s.activeChat;
+          if (!chatId || !s.cwd) return;
+          if (s.chatLoading) {
+            toast(set, tr("store.loading"), "danger");
+            return;
+          }
+          // 응답 중인 에이전트의 worktree 를 되돌리면 하던 작업이 사라진다.
+          if (chatRunning(s, chatId)) {
+            toast(set, tr("store.wsSyncBusy"), "danger");
+            return;
+          }
+          // 끝난 턴의 바뀐 내용 확인이 아직이면 기다린다 — 확인 전에 되돌리면 그 턴의 변경을 잃는다. 기다리는 사이
+          // 새 질문이 시작됐으면 맞추지 않는다. 맞추는 동안 시작한 질문은 끝나기를 기다렸다가 준비한다 (ask).
+          await workspaceIdle([chatId]);
+          if (chatRunning(get(), chatId)) {
+            toast(set, tr("store.wsSyncBusy"), "danger");
+            return;
+          }
+          const job = workspaceSync(s.cwd, chatId);
+          syncs.set(chatId, job);
+          try {
+            const { synced: n, skipped } = await job;
+            // 사본을 지금 원래 폴더 상태로 맞췄다 — 앞서 못 옮긴 파일 목록은 낡았다 (이번 결과가 대신 알린다).
+            forgetLostSkipped([chatId]);
+            toast(set, n ? tn("store.wsSynced", n) : tr("store.wsSyncNone"), "ok");
+            // 원래 폴더의 큰 새 파일은 사본에 옮기지 않았다 — 에이전트가 그 파일을 못 본다는 것을 놓치지 않게.
+            const note = copySkippedNote(skipped);
+            if (note) toast(set, note, "info");
+          } catch (err) {
+            toast(set, tr("store.wsSyncFailed", { error: untag(String(err)) }), "danger");
+          } finally {
+            if (syncs.get(chatId) === job) syncs.delete(chatId);
+          }
+        },
+
+        attachPaths: async (paths) => {
+          const list = [...new Set(paths.filter(Boolean))];
+          if (!list.length) return;
+          const room = MAX_ATTACHMENTS - get().attachments.length;
+          if (room <= 0) {
+            toast(set, tr("attach.full", { max: MAX_ATTACHMENTS }), "danger");
+            return;
+          }
+          if (list.length > room)
+            toast(set, tn("attach.tooMany", list.length - room, { max: MAX_ATTACHMENTS }), "danger");
+          try {
+            const { files, errors } = await attachFiles(list.slice(0, room));
+            if (errors.length) toast(set, tr("attach.failed", { error: errors.join("\n") }), "danger");
+            addAttachments(files);
+          } catch (err) {
+            toast(set, tr("attach.failed", { error: String(err) }), "danger");
+          }
+        },
+
+        attachPasted: async (bytes, ext) => {
+          if (get().attachments.length >= MAX_ATTACHMENTS) {
+            toast(set, tr("attach.full", { max: MAX_ATTACHMENTS }), "danger");
+            return;
+          }
+          try {
+            addAttachments([await savePastedImage(bytes, ext)]);
+          } catch (err) {
+            toast(set, tr("attach.failed", { error: String(err) }), "danger");
+          }
+        },
+
+        removeAttachment: (path) => {
+          if (!get().attachments.some((a) => a.path === path)) return;
+          set((st) => ({ attachments: st.attachments.filter((a) => a.path !== path) }));
+          void discardAttachments([path]).catch(() => {}); // 못 지워도 첨부 폴더에 파일 하나가 남을 뿐이다
         },
 
         openCompare: (compare) => set({ compare }),
@@ -1738,8 +2564,15 @@ export const useApp = create<AppState>()(
 
         retry: (id) => {
           const last = convOf(get().conversations, id).turns.at(-1);
-          if (last && last.status !== "running")
-            void get().ask(id, last.prompt, last.roundId, last.label ? { label: last.label } : undefined);
+          if (!last || last.status === "running") return;
+          // 표시말·첨부·앞선 문답을 붙이지 않음도 처음 보낸 그대로 다시 보낸다.
+          const opts = {
+            ...(last.label ? { label: last.label } : {}),
+            ...(last.attachments?.length ? { attachments: last.attachments } : {}),
+            ...(last.noHistory ? { history: false } : {}),
+            ...(last.fresh ? { fresh: last.fresh } : {}),
+          };
+          void get().ask(id, last.prompt, last.roundId, Object.keys(opts).length ? opts : undefined);
         },
 
         setLayout: (layout) => set({ layout }),
@@ -1797,6 +2630,8 @@ export const useApp = create<AppState>()(
         chats: s.chats,
         activeChat: s.activeChat,
         chatTrash: s.chatTrash,
+        // 전송창 첨부는 다시 켜도 남긴다 — 남기지 않으면 복사해 둔 사본이 아무도 모르게 첨부 폴더에 쌓인다.
+        attachments: s.attachments,
       }),
     },
   ),

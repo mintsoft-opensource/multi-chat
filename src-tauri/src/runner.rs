@@ -17,7 +17,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 #[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// 같은 설치가 이미 돌고 있을 때 오류 앞에 붙이는 표식. 프론트엔드가 화면 언어와 무관하게 알아본다
 /// (lib/store.ts 의 INSTALL_BUSY 와 같음).

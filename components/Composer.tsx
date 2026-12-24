@@ -1,12 +1,16 @@
 "use client";
 
+import type { ClipboardEvent } from "react";
 import clsx from "clsx";
-import { ArrowUp, LoaderCircle, Plus, Square } from "lucide-react";
+import { ArrowUp, LoaderCircle, Paperclip, Plus, Square } from "lucide-react";
 import type { AgentDef } from "@/lib/agents";
+import { MAX_ATTACHMENTS } from "@/lib/attachments";
+import { pickFiles } from "@/lib/bridge";
 import { useT } from "@/lib/i18n";
 import { convOf, isBusy, useAgents, useApp, useEnabledAgents } from "@/lib/store";
+import { AttachmentChip, pastedImageExt } from "./Attachments";
 import { PromptBox } from "./PromptBox";
-import { AgentTip } from "./ui";
+import { AgentTip, IconButton } from "./ui";
 
 export const BROADCAST_INPUT_ID = "broadcast-input";
 
@@ -93,6 +97,7 @@ function Roster() {
  * 동시 전송창 — 화면에서 유일하게 떠 있는 상자.
  * 전송 버튼은 무채색 흰 막대다 — 누가 받는지는 바로 옆의 칩이 이미 말해 주므로 버튼에는 색을 싣지 않는다.
  * hero = 첫 질문 전 화면 가운데, dock = 답변 아래 받침.
+ * 첨부(파일·이미지)는 전송 옆 클립 단추·붙여넣기·창에 끌어다 놓기로 넣고, 입력 글 바로 아래에 칩으로 쌓인다.
  */
 export function Composer({ visible, variant = "dock" }: { visible: AgentDef[]; variant?: "hero" | "dock" }) {
   const t = useT();
@@ -101,12 +106,38 @@ export function Composer({ visible, variant = "dock" }: { visible: AgentDef[]; v
   const conversations = useApp((s) => s.conversations);
   // 앱 업데이트를 받는 중이면 곧 앱이 다시 시작된다 — 새 질문은 받지 않고 그 이유를 전송창에 적는다.
   const updating = useApp((s) => s.updating);
-  const { broadcast, cancelAll } = useApp.getState();
+  const attachments = useApp((s) => s.attachments);
+  const { broadcast, cancelAll, attachPaths, attachPasted, removeAttachment } = useApp.getState();
 
   const busyIds = visible.filter((a) => isBusy(convOf(conversations, a.id))).map((a) => a.id);
   const idle = visible.filter((a) => !busyIds.includes(a.id));
   const canSend = idle.length > 0 && !!draft.trim() && !updating;
   const hero = variant === "hero";
+  const full = attachments.length >= MAX_ATTACHMENTS;
+
+  const attach = async () => {
+    try {
+      const paths = await pickFiles();
+      // 넘치거나 복사하지 못한 파일은 스토어가 알린다.
+      if (paths.length) await attachPaths(paths);
+    } catch (err) {
+      // 파일 고르는 창 자체를 열지 못한 경우.
+      const text = t("attach.failed", { error: String(err) });
+      useApp.setState((st) => ({ toasts: [...st.toasts, { id: `${Date.now()}`, text, tone: "danger" }] }));
+    }
+    document.getElementById(BROADCAST_INPUT_ID)?.focus();
+  };
+
+  /** 클립보드의 이미지는 첨부로 받는다. 글이 함께 든 복사(표·문서)는 글을 붙여넣는 쪽이 뜻에 맞아 그대로 둔다. */
+  const onPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const images = [...e.clipboardData.files].filter((f) => f.type.startsWith("image/"));
+    if (!images.length || e.clipboardData.getData("text/plain").trim()) return;
+    e.preventDefault();
+    void (async () => {
+      // 차례로 넣는다 — 한도(MAX_ATTACHMENTS)를 넘는 것은 스토어가 알리고 받지 않는다.
+      for (const f of images) await attachPasted(new Uint8Array(await f.arrayBuffer()), pastedImageExt(f.type));
+    })();
+  };
 
   const send = () => {
     const p = draft.trim();
@@ -120,6 +151,15 @@ export function Composer({ visible, variant = "dock" }: { visible: AgentDef[]; v
 
   const actions = (
     <div className="flex shrink-0 items-center gap-1.5">
+      <IconButton
+        label={full ? t("attach.full", { max: MAX_ATTACHMENTS }) : t("attach.buttonTitle")}
+        aria-label={t("attach.button")}
+        disabled={full}
+        onClick={() => void attach()}
+        className="size-8"
+      >
+        <Paperclip />
+      </IconButton>
       {busyIds.length > 0 && (
         <button
           type="button"
@@ -141,8 +181,10 @@ export function Composer({ visible, variant = "dock" }: { visible: AgentDef[]; v
               ? visible.length
                 ? t("composer.allBusy")
                 : t("composer.pickFirst")
-              : t("composer.sendTitle", { names: idle.map((a) => a.name).join(", ") }) +
-                (idle.length < visible.length ? `\n${t("composer.skipBusy")}` : "")
+              : !draft.trim() && attachments.length
+                ? t("attach.needText")
+                : t("composer.sendTitle", { names: idle.map((a) => a.name).join(", ") }) +
+                  (idle.length < visible.length ? `\n${t("composer.skipBusy")}` : "")
         }
         className={clsx(
           "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md pr-3 pl-2.5 text-[13px] font-semibold tabular-nums transition-colors duration-[120ms]",
@@ -174,6 +216,7 @@ export function Composer({ visible, variant = "dock" }: { visible: AgentDef[]; v
           value={draft}
           onChange={setDraft}
           onSubmit={send}
+          onPaste={onPaste}
           disabled={!idle.length || updating}
           maxHeight={240}
           ariaLabel={t("composer.ariaAsk")}
@@ -187,6 +230,18 @@ export function Composer({ visible, variant = "dock" }: { visible: AgentDef[]; v
           className={hero ? "min-h-[72px] text-[16px]" : "min-h-6 text-[15px]"}
         />
       </div>
+
+      {attachments.length > 0 && (
+        <ul aria-label={t("attach.listAria")} className="flex flex-wrap items-center gap-1.5 px-4 pt-2.5">
+          {attachments.map((a) => (
+            <li key={a.path} className="flex max-w-full min-w-0">
+              <AttachmentChip item={a} tone="raised-2" onRemove={() => removeAttachment(a.path)} />
+            </li>
+          ))}
+          {/* 한도에 닿으면 왜 더 못 넣는지 칩 옆에 적는다 (클립 단추도 그때 꺼진다). */}
+          {full && <li className="pl-1 text-xs text-fg-3">{t("attach.full", { max: MAX_ATTACHMENTS })}</li>}
+        </ul>
+      )}
 
       {updating && (
         <p role="status" className="flex items-center gap-1.5 px-4 pt-2 text-xs text-fg-2">

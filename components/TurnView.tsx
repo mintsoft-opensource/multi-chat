@@ -1,6 +1,6 @@
 "use client";
 
-import { memo, useState } from "react";
+import { memo, useState, type ComponentType } from "react";
 import clsx from "clsx";
 import {
   ChevronDown,
@@ -8,6 +8,7 @@ import {
   Combine,
   History,
   KeyRound,
+  Paperclip,
   RotateCcw,
   ScrollText,
   SquareTerminal,
@@ -17,45 +18,74 @@ import {
 import type { AgentDef } from "@/lib/agents";
 import { formatNumber, relocalize, rich, tn, useT, type MessageKey } from "@/lib/i18n";
 import { ACTIVITY_KEYS } from "@/lib/parsers";
-import { relocalizeTurnError, useApp, type Activity, type Turn } from "@/lib/store";
+import { relocalizeTurnError, useApp, type Activity, type Attachment, type Turn } from "@/lib/store";
 import { fmtSec } from "@/lib/useNow";
+import { SentAttachments } from "./Attachments";
 import { CopyButton, Markdown } from "./Markdown";
+import { ReviewIcon, RoundTag, turnLabel } from "./Round";
 import { Button } from "./ui";
+import { TurnChanges } from "./WorkspaceChanges";
 
 const AUTH_RE = /auth|login|log in|oauth|api[ _-]?key|401|unauthori[sz]ed|credential/i;
 
-/** 모두에게 보낸 질문: 위 질문 띠에 이미 크게 나오므로 칸 안에서는 한 줄. 누르면 펼친다. */
-function BroadcastPrompt({ prompt }: { prompt: string }) {
+/**
+ * 모두에게 보낸 질문: 위 질문 띠에 이미 크게 나오므로 칸 안에서는 한 줄. 누르면 펼친다.
+ * 앞에 질문 번호(R3)를 적고, 함께 보낸 첨부는 접혀 있을 때 개수만, 펼치면 칩으로 보인다.
+ */
+function BroadcastPrompt({ prompt, seq, attachments }: { prompt: string; seq?: number; attachments?: Attachment[] }) {
   const t = useT();
   const [open, setOpen] = useState(false);
+  const attached = attachments?.length ?? 0;
   return (
-    <button
-      type="button"
-      onClick={() => setOpen((v) => !v)}
-      aria-expanded={open}
-      title={open ? t("common.collapse") : t("turn.expand")}
-      className="group flex w-full items-baseline gap-2.5 rounded text-left"
-    >
-      <span className="shrink-0 text-xs text-fg-3">{t("turn.toAll")}</span>
-      <span
-        className={clsx(
-          "min-w-0 text-[13.5px] leading-5 whitespace-pre-wrap text-fg-2 group-hover:text-fg",
-          !open && "line-clamp-1",
-        )}
+    <div>
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        title={open ? t("common.collapse") : t("turn.expand")}
+        className="group flex w-full items-baseline gap-2.5 rounded text-left"
       >
-        {prompt}
-      </span>
-    </button>
+        <span className="flex shrink-0 items-baseline gap-1.5 text-xs text-fg-3">
+          {seq != null && <RoundTag seq={seq} />}
+          {t("turn.toAll")}
+        </span>
+        <span
+          className={clsx(
+            "min-w-0 flex-1 text-[13.5px] leading-5 whitespace-pre-wrap text-fg-2 group-hover:text-fg",
+            !open && "line-clamp-1",
+          )}
+        >
+          {prompt}
+        </span>
+        {attached > 0 && !open && (
+          <span className="flex shrink-0 items-center gap-1 self-center text-xs text-fg-3 tabular-nums">
+            <Paperclip aria-hidden className="size-3" />
+            <span aria-hidden>{attached}</span>
+            <span className="sr-only">{tn("attach.count", attached)}</span>
+          </span>
+        )}
+      </button>
+      {attached > 0 && open && <SentAttachments items={attachments!} className="mt-2" />}
+    </div>
   );
 }
 
 /**
- * 앱이 만들어 보낸 질문("합쳐 정리하기") — 질문 자리에는 무엇을 시켰는지만 짧게 적고,
- * 실제로 보낸 긴 글(질문 + 다른 답변들)은 눌러서 펼쳐 볼 수 있게 한다.
+ * 앱이 만들어 보낸 질문("합쳐 정리하기"·"서로 검토") — 질문 자리에는 무엇을 시켰는지만 짧게 적고,
+ * 실제로 보낸 긴 글(질문 + 다른 답변들)은 눌러서 펼쳐 볼 수 있게 한다. 무엇을 시켰는지는 앞의 그림으로도 가린다.
  */
-function LabelledPrompt({ label, prompt }: { label: string; prompt: string }) {
+function LabelledPrompt({
+  label: saved,
+  prompt,
+  icon: Icon = Combine,
+}: {
+  label: string;
+  prompt: string;
+  icon?: ComponentType<{ className?: string; "aria-hidden"?: boolean }>;
+}) {
   const t = useT();
   const [open, setOpen] = useState(false);
+  const label = turnLabel(saved);
   return (
     <div className="ml-auto w-fit max-w-[88%] rounded-lg bg-raised">
       <button
@@ -65,7 +95,7 @@ function LabelledPrompt({ label, prompt }: { label: string; prompt: string }) {
         title={open ? t("turn.sentHide") : t("turn.sentShow")}
         className="flex w-full items-start gap-2 rounded-lg px-3 py-2 text-left text-[14px] leading-6 text-fg"
       >
-        <Combine aria-hidden className="mt-[5px] size-3.5 shrink-0 text-fg-3" />
+        <Icon aria-hidden className="mt-[5px] size-3.5 shrink-0 text-fg-3" />
         <span className="min-w-0 flex-1">{label}</span>
         <ChevronDown
           aria-hidden
@@ -240,9 +270,10 @@ export const TurnView = memo(function TurnView({
   return (
     <article className={clsx("space-y-3", !first && "mt-6 border-t border-line pt-5")}>
       {hidePrompt ? null : turn.label ? (
-        <LabelledPrompt label={turn.label} prompt={turn.prompt} />
+        // 표시말이 있는 동시 질문은 서로 검토다 (합쳐 정리하기는 한 에이전트에게만 보낸다).
+        <LabelledPrompt label={turn.label} prompt={turn.prompt} icon={turn.roundId ? ReviewIcon : undefined} />
       ) : turn.roundId ? (
-        <BroadcastPrompt prompt={turn.prompt} />
+        <BroadcastPrompt prompt={turn.prompt} seq={turn.roundSeq} attachments={turn.attachments} />
       ) : (
         <p className="ml-auto w-fit max-w-[88%] rounded-lg bg-raised px-3 py-2 text-[14px] leading-6 whitespace-pre-wrap text-fg">
           {turn.prompt}
@@ -334,6 +365,9 @@ export const TurnView = memo(function TurnView({
           {rich("turn.stoppedAfter", { time: <span className="tabular-nums">{fmtSec(elapsed)}</span> })}
         </p>
       )}
+
+      {/* 작업 폴더 분리로 실행한 답변이면 이 답변에서 바뀐 파일 — 답변을 읽고 바로 살펴보고 적용할 수 있게 답 바로 아래에. */}
+      {turn.workspace && <TurnChanges turn={turn} def={def} />}
 
       {turn.warnings.length > 0 && <Warnings warnings={turn.warnings} />}
 

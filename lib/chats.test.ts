@@ -198,3 +198,115 @@ describe("대화 파일 형식", () => {
     expect(parseChat(body, opts(null)).conversations.claude.turns[0].raw).toEqual(["JSON 이 아닌 줄"]);
   });
 });
+
+describe("작업 폴더 분리·첨부·서로 검토 기록", () => {
+  const files = [{ path: "C:\\app\\attachments\\a.png", name: "a.png", size: 12, kind: "image" as const }];
+  const workspace = {
+    source: "D:\\api",
+    root: "D:\\wt\\claude",
+    base: "b1",
+    head: "h1",
+    files: [{ path: "src/a.ts", status: "M" as const, added: 3, removed: 1 }],
+    appliedAt: 99,
+  };
+
+  it("턴의 worktree 기록·첨부·기록 안 붙임, 세션의 분리 여부, 라운드의 종류·원본·원래 질문·첨부를 저장하고 그대로 읽는다", () => {
+    const t = turn("t1", { roundId: "r2", workspace, attachments: files, noHistory: true });
+    const rounds = [
+      { id: "r1", seq: 1, prompt: "q", agentIds: ["claude"], startedAt: 1, attachments: files },
+      {
+        id: "r2",
+        seq: 2,
+        prompt: "R1 답변 서로 검토",
+        agentIds: ["claude"],
+        startedAt: 2,
+        kind: "review" as const,
+        source: "r1",
+        question: "q",
+      },
+    ];
+    const body = serializeChat(
+      { conversations: { claude: { sessionId: "s1", isolated: true, turns: [t] } }, rounds, roundSeq: 2 },
+      "D:\\api",
+    );
+    const back = parseChat(body, opts());
+    expect(back.conversations.claude).toEqual({ sessionId: "s1", isolated: true, turns: [t] });
+    expect(back.rounds).toEqual(rounds);
+  });
+
+  it("바뀐 내용을 확인하는 중에 앱이 닫혔으면 확인하지 못한 기록으로 닫는다 (pending·head 없음)", () => {
+    const t = turn("t1", { workspace: { source: "D:\\api", root: "D:\\wt", base: "b1", pending: true } });
+    const body = serializeChat(
+      { conversations: { claude: { sessionId: null, turns: [t] } }, rounds: [], roundSeq: 0 },
+      "D:\\api",
+    );
+    const ws = parseChat(body, opts()).conversations.claude.turns[0].workspace!;
+    expect(ws.pending).toBeUndefined();
+    expect(ws.head).toBeUndefined();
+    expect(ws.error).toBe("바뀐 내용을 확인하기 전에 앱이 닫혔습니다");
+    expect(ws).toMatchObject({ source: "D:\\api", root: "D:\\wt", base: "b1" });
+  });
+
+  it("모양이 틀린 worktree 기록·첨부는 버리고, 분리 여부가 없는 예전 파일은 공유 폴더 세션으로 읽는다", () => {
+    const body = JSON.stringify({
+      format: 1,
+      cwd: "D:\\api",
+      conversations: {
+        claude: {
+          sessionId: "s",
+          turns: [{ ...turn("t1"), workspace: { root: 3 }, attachments: [{ path: 1 }, "x"] }],
+        },
+      },
+      rounds: [{ id: "r1", seq: 1, prompt: "q", agentIds: ["claude"], startedAt: 1, attachments: "nope" }],
+    });
+    const back = parseChat(body, opts());
+    const t = back.conversations.claude.turns[0];
+    expect("workspace" in t).toBe(false);
+    expect("attachments" in t).toBe(false);
+    expect(back.conversations.claude.isolated).toBeUndefined();
+    expect("attachments" in back.rounds[0]).toBe(false);
+  });
+
+  it("다시 보내기 재료(fresh)는 모양이 맞을 때만 읽고, 깨졌거나 예전 형식(freshPrompt)이면 버린다", () => {
+    const synthesis = { kind: "synthesis" as const, round: "r1", sources: ["codex", "gemini"] };
+    const review = { kind: "review" as const, round: "r1", peers: ["claude", "codex"] };
+    const good = serializeChat(
+      {
+        conversations: { claude: { sessionId: null, turns: [turn("t1", { fresh: synthesis }), turn("t2", { fresh: review })] } },
+        rounds: [],
+        roundSeq: 0,
+      },
+      "D:\\api",
+    );
+    const kept = parseChat(good, opts()).conversations.claude.turns;
+    expect(kept.map((t) => t.fresh)).toEqual([synthesis, review]);
+
+    const broken = [
+      { kind: "review", round: "r1" }, // peers 없음
+      { kind: "synthesis", round: "r1", sources: 3 }, // 배열이 아님
+      { kind: "review", round: "r1", peers: ["claude", 7] }, // 문자열이 아닌 id
+      { kind: "synthesis", sources: [] }, // round 없음
+      { kind: "other", round: "r1", peers: [] }, // 모르는 종류
+      "옛 프롬프트",
+    ];
+    const body = JSON.stringify({
+      format: 1,
+      cwd: "D:\\api",
+      conversations: {
+        claude: {
+          sessionId: null,
+          turns: [
+            ...broken.map((fresh, i) => ({ ...turn(`b${i}`), fresh })),
+            { ...turn("old"), freshPrompt: "예전에 저장하던 프롬프트 전문" },
+          ],
+        },
+      },
+    });
+    const turns = parseChat(body, opts()).conversations.claude.turns;
+    expect(turns).toHaveLength(broken.length + 1);
+    for (const t of turns) {
+      expect("fresh" in t).toBe(false);
+      expect("freshPrompt" in t).toBe(false);
+    }
+  });
+});

@@ -132,15 +132,18 @@ describe("합쳐 정리하기", () => {
     expect(sent).toContain("<question>\n테스트는 어떻게 실행해?\n</question>");
     expect(sent).toContain('<answer agent="Codex">\n답변입니다\n</answer>');
     expect(sent).toContain('<answer agent="Qwen Code">');
-    expect(sent).not.toContain('agent="Claude Code"'); // 자기 답변은 다시 붙이지 않는다
-    expect(sent).toMatch(/방금 당신이 한 답변과 함께/);
 
     const turns = st().conversations.claude.turns;
     expect(turns).toHaveLength(2);
     expect(turns[1].label).toBe("합쳐 정리하기: 내 답변과 Codex · Qwen Code 답변 비교");
-    // 세션이 없으면 앞선 문답(자기 답변)이 앞에 붙는다 — 비교할 자기 답변이 그렇게 전달된다.
-    expect(sent.endsWith(turns[1].prompt)).toBe(true);
-    expect(sent).toContain("Assistant:\n답변입니다");
+    // 세션이 없으면 자기 답변을 맨 앞에 직접 넣고 앞선 문답은 붙이지 않는다 — 앞선 문답은 최근 몇 턴만 붙으니
+    // 오래된 라운드의 답이면 조용히 빠진다 (길이 제한이 없어도).
+    expect(sent.indexOf('<answer agent="Claude Code">\n답변입니다\n</answer>')).toBeGreaterThan(-1);
+    expect(sent.indexOf('agent="Claude Code"')).toBeLessThan(sent.indexOf('agent="Codex"'));
+    expect(sent).toMatch(/당신\(Claude Code\)과 다른 AI 에이전트들이/);
+    expect(sent).not.toContain("Previous conversation");
+    expect(sent).toBe(turns[1].prompt);
+    expect(turns[1]).toMatchObject({ noHistory: true, usedHistoryFallback: false });
     expect(turns[1].prompt.startsWith("아래는 같은 질문에")).toBe(true);
     // 질문(라운드)의 답을 바꾸지 않는다 — 이 칸의 다음 답변일 뿐이다.
     expect(turns[1].roundId).toBeUndefined();

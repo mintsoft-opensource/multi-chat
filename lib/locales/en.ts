@@ -151,8 +151,8 @@ export const en: Record<keyof typeof ko, string> = {
   "app.demoBanner":
     "Browser demo mode. Answers are simulated output; the real CLIs run in the desktop app (npm run app:dev).",
   "markdown.copyCode": "Copy code",
-  "drop.checkFailed": "Couldn't check the dropped folders: {error}",
-  "drop.noFolder": "No folders found among the dropped items",
+  "drop.checkFailed": "Couldn't check the dropped items: {error}",
+  "drop.noFolder": "No folders or files found among the dropped items",
   "drop.newProject": "Open as a new project",
   "drop.newProjectDesc":
     "Switches the working folder to this folder. If you drop several, the first one becomes the working folder. The current chat stays in its original project.",
@@ -320,6 +320,10 @@ export const en: Record<keyof typeof ko, string> = {
   "pmenu.removeNote": "It's only removed from the list; the folder stays.",
   "common.chatsDeleted_one": " Its {n} saved chat is deleted too.",
   "common.chatsDeleted_other": " Its {n} saved chats are deleted too.",
+  "common.worktreesDeleted":
+    "The agent work folders and any changes not yet applied to the original folder are deleted too.",
+  "common.worktreesMaybeDeleted":
+    "Couldn't check for agent work folders. If there are any, they and any changes not yet applied to the original folder are deleted too.",
   "pmenu.remove": "Remove",
   "pmenu.addFolder": "Add folder",
   "pmenu.onlyOne": "It's the only project, so it can't be removed",
@@ -603,4 +607,194 @@ export const en: Record<keyof typeof ko, string> = {
   "store.promptTooLongBytes":
     "{name}: this agent takes the question as a command-line argument, so it can only send {limit} bytes (now {count}; letters outside English, such as Korean, take 2–4 bytes each). Please shorten the question",
   "store.installStopFailed": "Couldn't stop the {name} install: {error}",
+
+  // ── 작업 폴더 분리 (git worktree) ──
+  "store.busyIsolate":
+    "A project with a chat in progress can't turn separate work folders on or off. Try again once it finishes or you stop it",
+  "store.isolateNotGit":
+    "The original folder isn't a git repository, so this ran right in the original folder without separation",
+  "store.isolateNoGit":
+    "git wasn't found, so this ran right in the original folder without separation. Install git to give each agent its own copy",
+  "store.isolateLater":
+    "This question ran right in the original folder. From the next question, each agent works in its own copy",
+  "store.wsPrepareFailed": "Couldn't prepare the agent's work folder: {error}",
+  "store.wsCarried": "Changes the previous turn couldn't record will be included in this turn's changes",
+  "store.wsCopySkipped_one":
+    "{n} new file over {limit} in the original folder wasn't copied to the agent work folder: {files}",
+  "store.wsCopySkipped_other":
+    "{n} new files over {limit} in the original folder weren't copied to the agent work folder: {files}",
+  "store.wsGone": "The agent's work folder is gone, so its changes couldn't be checked",
+  "store.wsCaptureFailed": "Couldn't check the changes: {error}",
+  "store.wsPending": "Still checking the changes. Try again in a moment",
+  "store.wsNothing": "There are no changes to apply",
+  "store.wsApplied_one": "Applied {n} changed file from {name} to the original folder",
+  "store.wsApplied_other": "Applied {n} changed files from {name} to the original folder",
+  "store.wsApplyFailed": "Couldn't apply the changes to the original folder: {error}",
+  "store.wsAlreadyApplied": "These changes were already applied to the original folder",
+  "store.wsSyncBusy":
+    "Agents are still answering, so their work folders can't be synced. Try again once they finish or you stop them",
+  "store.wsSynced_one": "Synced {n} agent work folder to the current original folder",
+  "store.wsSynced_other": "Synced {n} agent work folders to the current original folder",
+  "store.wsSyncNone": "This chat has no agent work folders to sync",
+  "store.wsSyncFailed": "Couldn't sync the agent work folders: {error}",
+  "store.wsRemoveFailed": "Couldn't clean up the agent work folders of the deleted chat: {error}",
+  "chats.wsInterrupted": "The app closed before the changes were checked",
+
+  // ── 서로 검토시키기 ──
+  "store.reviewNeed": "You need at least 2 finished answers for a cross-review",
+  "store.reviewNobody": "No agent can take the review. Check that they aren't busy or turned off",
+  "review.roundLabel": "R{n} cross-review",
+  "review.labelOwn": "R{n} cross-review: my answer vs {names}",
+  "review.labelAll": "R{n} review: {names}",
+  "review.whoOwn":
+    "Below are answers that other AI agents gave separately to the same question. Review them against the answer you gave to this question earlier.",
+  "review.whoOwnBelow":
+    "Below are answers that you ({name}) and other AI agents gave separately to the same question. The first one is yours; review the others.",
+  "review.whoNone": "Below are answers that several AI agents gave separately to the same question. Review them.",
+  "review.step1":
+    "1. For each of the other agents' answers, point out specifically what is wrong, what is missing and which claims are poorly supported.",
+  "review.step2":
+    "2. Compare them with your answer and say plainly where another answer is better and what you missed.",
+  "review.step3":
+    "3. Write a corrected final answer that reflects the review. If your first answer was right, say why you keep it.",
+  "review.step2None": "2. Where the answers disagree, decide which one is right and give your reasons.",
+  "review.step3None": "3. Write the most accurate final answer, reflecting the review.",
+  "export.reviewNote": "_(A request for the agents to review each other's answers to this question)_",
+
+  // ── 완료 알림 (OS 알림) ──
+  "notify.appName": "Multi Chat",
+  "notify.answers_one": "{n} answer in",
+  "notify.answers_other": "{n} answers in",
+  "notify.noAnswer": "no answers",
+  "notify.errors": "{n} failed",
+  "notify.stopped": "{n} stopped",
+  "notify.soloDone": "answer in",
+  "notify.soloError": "ended with an error",
+  "notify.seconds": "{s}s",
+  "notify.minutes": "{m}m {s}s",
+
+  // ── 파일·이미지 첨부 ──
+  "attach.preamble": "Attached files — read them yourself if they help:",
+  "attach.full": "You can attach up to {max} files",
+  "attach.tooMany_one": "You can attach up to {max} files, so {n} file was left out",
+  "attach.tooMany_other": "You can attach up to {max} files, so {n} files were left out",
+  "attach.failed": "Couldn't attach the files: {error}",
+  "attach.needText": "Type a question to send with the attachments",
+  "bridge.filesPrompt": "Paths of files to attach (separate several with ;)",
+  "export.attachments": "Attached: {names}",
+  "export.changed_one": "{n} file changed: {files}",
+  "export.changed_other": "{n} files changed: {files}",
+  "export.applied": " · applied to the original folder",
+
+  // ── 작업 폴더 분리: 상단 바 메뉴 ──
+  "isolate.label": "Separate folders",
+  "isolate.title": "Separate work folders",
+  "isolate.triggerOn": "Separate work folders: on. Each agent works in its own agent work folder",
+  "isolate.triggerOff": "Separate work folders: off. All agents work in the same folder",
+  "isolate.stateOn": "On",
+  "isolate.stateOff": "Off",
+  "isolate.switch": "Separate work folders for the {name} project",
+  "isolate.leadOn": "From the next question, each agent works in its own agent work folder.",
+  "isolate.leadOff": "Right now all agents work in the same folder.",
+  "isolate.point1":
+    "Each agent edits files in its own work folder, a copy of the project (git worktree). Agents that edit the same file don't overwrite each other.",
+  "isolate.point2":
+    "Every answer shows what that agent changed. Compare them and apply only the one you like to the original folder.",
+  "isolate.point3":
+    "Files that git ignores (node_modules, .env and so on) and new files over 50 MB in the original folder aren't copied to the agent work folders.",
+  "isolate.point4": "Works only in git repositories. Anywhere else, agents keep running together in the original folder.",
+  "isolate.busy":
+    "A chat in this project is still answering, so this can't be changed right now. Change it once it finishes or you stop it.",
+  "isolate.sync": "Sync to the original folder again",
+  "isolate.syncDesc": "Puts every agent work folder of this chat back to the current state of the original folder.",
+  "isolate.syncConfirm":
+    "Changes that exist only in the agent work folders and haven't been applied will be lost. Sync them?",
+  "isolate.syncDo": "Sync",
+  "isolate.syncing": "Syncing…",
+  "isolate.syncNoChat": "This chat has no questions yet, so there are no agent work folders to sync",
+  "isolate.syncBusy": "Can't sync while agents are answering. Try again once they finish or you stop them",
+  "stage.isolated": " With separate work folders on, each agent works in its own agent work folder.",
+
+  // ── 작업 폴더 분리: 답변마다 바뀐 내용 ──
+  "changes.aria": "Files {name} changed in this answer",
+  "changes.pending": "Checking changes…",
+  "changes.none": "No files changed",
+  "changes.failed": "Couldn't check the changes",
+  "changes.files_one": "{n} file changed",
+  "changes.files_other": "{n} files changed",
+  "changes.filesShort_one": "{n} file",
+  "changes.filesShort_other": "{n} files",
+  "changes.binary": "binary",
+  "changes.view": "View changes",
+  "changes.apply": "Apply to original folder",
+  "changes.applyConfirm_one": "Apply the {n} file {name} changed to the original folder?",
+  "changes.applyConfirm_other": "Apply the {n} files {name} changed to the original folder?",
+  "changes.applyDo": "Apply",
+  "changes.applying": "Applying…",
+  "changes.applied": "Applied to the original folder · {time}",
+  "changes.appliedMark": "Applied",
+  "changes.chipTitle_one": "{n} file changed in this answer. Click to view the changes",
+  "changes.chipTitle_other": "{n} files changed in this answer. Click to view the changes",
+  "changes.chipPending": "Checking changes",
+  "changes.chipFailed": "Couldn't check changes",
+  "changes.chipNone": "No changes",
+  "changes.agentPick": "Agent whose changes to view",
+  "changes.fileList": "Changed files",
+  "changes.diffAria": "Changes by {name}",
+  "changes.jump": "Jump to the changes in {path}",
+  "changes.loading": "Loading the changes",
+  "changes.loadFailed": "Couldn't load the changes",
+  "changes.empty": "No files changed in this answer.",
+  "changes.truncated":
+    "The changes are long, so only the first part is shown. Check the rest in the agent's work folder.",
+  "changes.capped": "There are many lines, so only the first {shown} are shown.",
+  "changes.showMore": "Show {n} more lines",
+  "changes.omitted": "The changes are long, so this file couldn't be shown",
+  "changes.binaryNote": "Binary file, so its contents aren't shown",
+  "changes.noNewline": "No newline at end of file",
+  "changes.statusA": "Added",
+  "changes.statusM": "Modified",
+  "changes.statusD": "Deleted",
+  "changes.statusR": "Renamed",
+  "changes.gone": "These changes are no longer here. The pane may have been cleared, or you moved to another chat.",
+  "changes.openFolder": "Open the agent's work folder",
+  "changes.skipped_one": "{n} new file over {limit} won't be applied to the original folder",
+  "changes.skipped_other": "{n} new files over {limit} won't be applied to the original folder",
+  "changes.skippedWhere_one": "It stays only in the agent's work folder. Move it yourself if you need it.",
+  "changes.skippedWhere_other": "They stay only in the agent's work folder. Move them yourself if you need them.",
+
+  // ── 서로 검토시키기: 질문 띠 ──
+  "review.action": "Cross-review",
+  "review.actionTitle":
+    "Agents read each other's answers, point out mistakes and give a corrected answer. The results appear side by side as a new question",
+  "review.desc":
+    "The agents you pick read each other's answers, point out what is wrong or missing, then write a corrected final answer. The results appear side by side as the answers to the next question (R{n}).",
+  "review.participants": "Agents taking part",
+  "review.send_one": "Send to {n} agent for review",
+  "review.send_other": "Send to {n} agents for review",
+  "review.needTwo": "Pick at least 2 agents",
+  "review.unavailable":
+    "At least 2 agents must be able to take part. Agents that are answering or turned off can't join",
+  "review.sourceLabel": "Reviewed question",
+  "round.tagTitle": "Question {n} of this chat",
+
+  // ── 완료 알림: 설정 ──
+  "about.notify": "Completion notifications",
+  "about.notifyNote":
+    "When this window is behind other windows or minimized, a system notification tells you once all answers to a question have arrived. Nothing is sent while you are looking at the window.",
+  "about.notifyLabel": "Notify when all answers arrive while the window is in the background",
+
+  // ── 파일·이미지 첨부: 전송창·질문 ──
+  "attach.button": "Attach files or images",
+  "attach.buttonTitle": "Attach files or images\nYou can also paste an image or drag files onto the window",
+  "attach.listAria": "Attachments to send",
+  "attach.sentAria": "Attachments sent with this question",
+  "attach.remove": "Remove {name}",
+  "attach.revealTitle": "{name} · {size}\nClick to show where the file is",
+  "attach.kindImage": "Image",
+  "attach.kindFile": "File",
+  "attach.count_one": "{n} attachment",
+  "attach.count_other": "{n} attachments",
+  "drop.filesNote":
+    "Files and images are attached to your next question wherever you drop them. Only folders open as projects.",
 };

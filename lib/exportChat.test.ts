@@ -236,6 +236,74 @@ describe("마크다운 내보내기", () => {
     expect(md.match(/## 질문/g)).toHaveLength(1);
   });
 
+  it("질문 아래에 첨부 이름을, 답변 아래에 바뀐 파일을 적는다 (많으면 줄여서, 적용했으면 표시)", () => {
+    const files = Array.from({ length: 12 }, (_, i) => ({
+      path: `src/f${i}.ts`,
+      status: "M" as const,
+      added: 1,
+      removed: 0,
+    }));
+    const md = chatToMarkdown(
+      input({
+        session: {
+          rounds: [
+            round("r1", {
+              attachments: [
+                { path: "C:\\att\\spec.md", name: "spec.md", size: 1, kind: "file" },
+                { path: "C:\\att\\shot.png", name: "shot.png", size: 1, kind: "image" },
+              ],
+            }),
+          ],
+          conversations: {
+            claude: {
+              sessionId: null,
+              turns: [
+                turn("t1", "claude", {
+                  roundId: "r1",
+                  workspace: { source: "D:\\api", root: "D:\\wt", base: "b", head: "h", files, appliedAt: 5 },
+                }),
+              ],
+            },
+            codex: {
+              sessionId: null,
+              turns: [
+                turn("t2", "codex", {
+                  roundId: "r1",
+                  workspace: { source: "D:\\api", root: "D:\\wt2", base: "b", head: "h", files: files.slice(0, 1) },
+                }),
+              ],
+            },
+          },
+        },
+      }),
+    );
+    expect(md).toContain("> 테스트는 어떻게 실행해?\n\n첨부: `spec.md`, `shot.png`");
+    expect(md).toContain(
+      "_바뀐 파일 12개: `src/f0.ts`, `src/f1.ts`, `src/f2.ts`, `src/f3.ts`, `src/f4.ts`, `src/f5.ts`, `src/f6.ts`, `src/f7.ts`, `src/f8.ts`, `src/f9.ts`, 외 2개 · 원래 폴더에 적용함_",
+    );
+    expect(md).toContain("codex 의 답\n\n_바뀐 파일 1개: `src/f0.ts`_");
+  });
+
+  it("서로 검토 라운드는 표시말과 함께 검토 요청이라고 적는다 (라운드 기록이 밀려나도 턴의 표시말로)", () => {
+    const md = chatToMarkdown(
+      input({
+        session: {
+          rounds: [round("r2", { prompt: "R1 답변 서로 검토", kind: "review", source: "r1" })],
+          conversations: {
+            claude: { sessionId: null, turns: [turn("t1", "claude", { roundId: "r2", prompt: "아주 긴 검토 프롬프트" })] },
+            codex: {
+              sessionId: null,
+              turns: [turn("t2", "codex", { roundId: "old", prompt: "아주 긴 검토 프롬프트", label: "R0 검토: Claude Code 답변" })],
+            },
+          },
+        },
+      }),
+    );
+    expect(md).toContain("> R1 답변 서로 검토\n\n_(이 질문의 답변들을 에이전트끼리 서로 검토하게 한 요청)_");
+    expect(md).toContain("> R0 검토: Claude Code 답변");
+    expect(md).not.toContain("아주 긴 검토 프롬프트");
+  });
+
   it("프로젝트를 모르면 폴더 줄을 빼고, 제목이 비면 이름 없는 대화로 적는다", () => {
     const md = chatToMarkdown(input({ title: "  \n ", project: null }));
     expect(md.startsWith("# 이름 없는 대화\n")).toBe(true);

@@ -30,7 +30,7 @@
   --color-danger: #ff6682;
   --color-danger-fg: #ff9dad;
   --color-warn: #e5b045;
-  --color-ok: #4cc38a; /* 설치 성공 · 저장됨에만 */
+  --color-ok: #4cc38a; /* 설치 성공 · 저장됨 · 적용함, 그리고 바뀐 내용의 더한 줄(+) — 지운 줄(−)은 danger */
 
   --animate-tip: tip-blink 1.06s steps(1, end) infinite;
   @keyframes tip-blink {

@@ -2,13 +2,14 @@
 
 import { useEffect, useMemo, useState } from "react";
 import clsx from "clsx";
-import { CircleCheck, CircleX, X } from "lucide-react";
+import { CircleCheck, CircleX, Info, X } from "lucide-react";
 import { cancelStaleRuns, isTauri, onAppClose } from "@/lib/bridge";
 import { useT } from "@/lib/i18n";
 import { computeRace } from "@/lib/race";
 import { convOf, isBusy, useAgents, useApp, useEnabledAgents, visibleAgents } from "@/lib/store";
 import { dueForCheck, useUpdate } from "@/lib/update";
 import { useNow } from "@/lib/useNow";
+import { ChangesDialog } from "./ChangesDialog";
 import { Composer } from "./Composer";
 import { DiffDialog } from "./DiffDialog";
 import { DropOverlay } from "./DropOverlay";
@@ -42,6 +43,8 @@ function Toasts() {
         >
           {toast.tone === "ok" ? (
             <CircleCheck className="mt-0.5 size-4 shrink-0 text-ok" />
+          ) : toast.tone === "info" ? (
+            <Info className="mt-0.5 size-4 shrink-0 text-fg-3" />
           ) : (
             <CircleX className="mt-0.5 size-4 shrink-0 text-danger" />
           )}
@@ -184,6 +187,7 @@ export default function App() {
       <SettingsDialog />
       <InstallDialog />
       <DiffDialog visible={visible} />
+      <ChangesDialog />
       <UpdateDialog />
       <Toasts />
       <DropOverlay />

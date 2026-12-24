@@ -52,6 +52,14 @@ describe("프리셋 인자", () => {
     expect(r.stdin).toBe("hi\nthere");
   });
 
+  it("codex: 쉼표가 든 이미지 경로는 --image= 로 넘기지 않는다 (codex 가 값을 쉼표로 나눈다)", () => {
+    const r = preset("codex").build(
+      opts({ sessionId: "t1", images: ["C:\\att\\a.png", "C:\\att\\b,c.png", "C:\\att\\d.png"] }),
+    );
+    expect(r.args.slice(-4)).toEqual(["t1", "--image=C:\\att\\a.png", "--image=C:\\att\\d.png", "-"]);
+    expect(r.args.join(" ")).not.toContain("b,c.png");
+  });
+
   it("인자 방식 에이전트는 프롬프트를 마지막 인자로", () => {
     const r = preset("copilot").build(opts({ permission: "full" }));
     expect(r.stdin).toBeNull();

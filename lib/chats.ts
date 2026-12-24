@@ -4,9 +4,10 @@
  * 목록(메타)은 설정과 함께 localStorage 에, 본문은 백엔드가 앱 데이터 폴더의 파일로 저장한다.
  * 이 모듈은 본문을 파일 형식으로 바꾸고(줄이기 포함) 다시 읽는 순수 함수만 둔다.
  */
+import { reviveAttachments } from "./attachments";
 import { t as tr } from "./i18n";
 import { safeSlice } from "./text";
-import type { Conversation, Round, Turn } from "./store";
+import type { Conversation, FreshRecipe, Round, Turn, TurnWorkspace } from "./store";
 
 export interface ChatMeta {
   id: string;
@@ -73,6 +74,7 @@ export function serializeChat(
         id,
         {
           sessionId: c.sessionId,
+          ...(c.isolated ? { isolated: true } : {}),
           turns: c.turns.slice(-TURN_KEEP).map(slimTurn),
         },
       ]),
@@ -87,11 +89,61 @@ export function serializeChat(
   });
 }
 
+/**
+ * 파일에서 읽은 작업 폴더 기록. 모양이 틀리면 버린다.
+ * 바뀐 내용을 확인하는 중(pending)에 저장된 채 앱이 닫혔으면 확인은 끝나지 않은 것 — 확인하지 못한 기록으로 닫는다.
+ */
+function reviveWorkspace(raw: unknown): TurnWorkspace | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const w = raw as Partial<TurnWorkspace>;
+  if (typeof w.source !== "string" || typeof w.root !== "string" || typeof w.base !== "string") return undefined;
+  if (!w.pending) return { ...w, source: w.source, root: w.root, base: w.base };
+  const { pending: _pending, head: _head, files: _files, ...rest } = w;
+  return { ...rest, source: w.source, root: w.root, base: w.base, error: rest.error ?? tr("chats.wsInterrupted") };
+}
+
+/** 문자열만 담긴 배열이면 그대로, 아니면 undefined. */
+const stringList = (v: unknown): string[] | undefined =>
+  Array.isArray(v) && v.every((x) => typeof x === "string") ? v : undefined;
+
+/**
+ * 파일에서 읽은 다시 보내기 재료(FreshRecipe) — 모양이 맞을 때만 남긴다. 깨진 재료로 다시 보내면 프롬프트를 만들다
+ * 예외가 나 단추가 아무 일도 하지 않으므로, 버리고 처음 프롬프트를 그대로 보내게 한다.
+ */
+function reviveFresh(raw: unknown): FreshRecipe | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.round !== "string") return undefined;
+  if (r.kind === "synthesis") {
+    const sources = stringList(r.sources);
+    return sources ? { kind: "synthesis", round: r.round, sources } : undefined;
+  }
+  if (r.kind === "review") {
+    const peers = stringList(r.peers);
+    return peers ? { kind: "review", round: r.round, peers } : undefined;
+  }
+  return undefined;
+}
+
 /** 파일에서 읽은 턴 — 저장 당시 응답 중이던 턴은 '중지됨'으로 닫는다. 빠진 필드는 기본값으로 채운다. */
 function reviveTurn(raw: Partial<Turn>, savedAt: number | null): Turn | null {
   if (!raw || typeof raw.id !== "string" || typeof raw.agentId !== "string") return null;
+  // freshPrompt: 개발 중 한때 프롬프트 전문을 저장하던 필드 — 지금은 쓰지 않으므로 버린다.
+  const {
+    workspace: rawWorkspace,
+    attachments: rawAttachments,
+    fresh: rawFresh,
+    freshPrompt: _oldFresh,
+    ...rest
+  } = raw as Partial<Turn> & { freshPrompt?: unknown };
+  const workspace = reviveWorkspace(rawWorkspace);
+  const attachments = reviveAttachments(rawAttachments);
+  const fresh = reviveFresh(rawFresh);
   const t: Turn = {
-    ...raw,
+    ...rest,
+    ...(workspace ? { workspace } : {}),
+    ...(attachments ? { attachments } : {}),
+    ...(fresh ? { fresh } : {}),
     id: raw.id,
     agentId: raw.agentId,
     prompt: typeof raw.prompt === "string" ? raw.prompt : "",
@@ -117,9 +169,11 @@ function reviveTurn(raw: Partial<Turn>, savedAt: number | null): Turn | null {
 /** 파일에서 읽은 라운드 — '좋은 답' 표시는 지금 있는 에이전트이고 그 질문을 받았을 때만 남긴다 (예전 파일에는 없다). */
 function reviveRound(raw: Round, known: (agentId: string) => boolean): Round {
   if (!raw || typeof raw !== "object") return raw;
-  const { best, ...rest } = raw;
+  const { best, attachments: rawAttachments, ...rest } = raw;
+  const attachments = reviveAttachments(rawAttachments);
+  const base = attachments ? { ...rest, attachments } : rest;
   const ok = typeof best === "string" && known(best) && Array.isArray(raw.agentIds) && raw.agentIds.includes(best);
-  return ok ? { ...rest, best } : rest;
+  return ok ? { ...base, best } : base;
 }
 
 /**
@@ -138,7 +192,7 @@ export function parseChat(
   const data = JSON.parse(body) as {
     savedAt?: number;
     cwd?: string | null;
-    conversations?: Record<string, { sessionId?: string | null; turns?: Partial<Turn>[] }>;
+    conversations?: Record<string, { sessionId?: string | null; isolated?: boolean; turns?: Partial<Turn>[] }>;
     rounds?: Round[];
     roundSeq?: number;
   };
@@ -152,6 +206,7 @@ export function parseChat(
     const turns = c.turns.map((t) => reviveTurn(t, savedAt)).filter((t): t is Turn => t !== null);
     conversations[id] = {
       sessionId: moved ? null : (c.sessionId ?? null),
+      ...(c.isolated === true ? { isolated: true } : {}),
       turns,
     };
   }

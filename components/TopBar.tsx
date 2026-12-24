@@ -22,6 +22,7 @@ import { useT, type MessageKey } from "@/lib/i18n";
 import { useApp } from "@/lib/store";
 import type { Permission } from "@/lib/tools";
 import { useUpdate } from "@/lib/update";
+import { IsolationMenu } from "./IsolationMenu";
 import { ProjectMenu } from "./ProjectMenu";
 import { oneLine } from "./projectFormat";
 import { IconButton, Segmented, floatClass } from "./ui";
@@ -166,7 +167,7 @@ function UpdateNotice() {
 }
 
 /**
- * 상단 바. 왼쪽은 "어디서"(지금 프로젝트와 그 폴더, 그 안의 어느 대화), 오른쪽은 "어떻게"(권한 · 배치 · 내보내기 · 설정).
+ * 상단 바. 왼쪽은 "어디서"(지금 프로젝트와 그 폴더, 그 안의 어느 대화), 오른쪽은 "어떻게"(작업 폴더 분리 · 권한 · 배치 · 내보내기 · 설정).
  * 앱 이름과 프로젝트·대화 목록은 왼쪽 사이드바에 있다.
  */
 export function TopBar() {
@@ -182,6 +183,7 @@ export function TopBar() {
 
       <div className="ml-auto flex shrink-0 items-center gap-1.5 pl-3">
         <UpdateNotice />
+        <IsolationMenu />
         <PermissionMenu />
         <Segmented
           label={t("topbar.layout")}

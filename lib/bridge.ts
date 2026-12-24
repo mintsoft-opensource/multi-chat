@@ -1,18 +1,38 @@
 /**
  * Tauri 백엔드 호출 래퍼. 브라우저(`npm run dev` 단독)에서는 데모 모드로 대체한다.
  */
-import { Channel, invoke as rawInvoke, type InvokeArgs } from "@tauri-apps/api/core";
+import { Channel, invoke as rawInvoke, type InvokeArgs, type InvokeOptions } from "@tauri-apps/api/core";
 import { getLocale, t, type Locale } from "./i18n";
 import {
+  DEMO_ATTACHMENTS_DIR,
+  mockAttachFiles,
   mockCancel,
   mockDeleteSecret,
   mockDetect,
+  mockDiscardAttachments,
   mockInstall,
   mockRun,
+  mockSavePastedImage,
   mockSecretStatus,
   mockSetSecret,
+  mockWorkspaceCapture,
+  mockWorkspaceCopies,
+  mockWorkspaceDiff,
+  mockWorkspacePrepare,
+  mockWorkspaceRemove,
+  mockWorkspaceSync,
 } from "./mock";
-import type { AgentStatus, ProcessRequest, RunEvent, SecretStatus } from "./tools";
+import type {
+  AgentStatus,
+  Attachment,
+  ProcessRequest,
+  RunEvent,
+  SecretStatus,
+  WorkspaceCapture,
+  WorkspaceDiff,
+  WorkspaceInfo,
+  WorkspaceSync,
+} from "./tools";
 
 /** 이 화면(페이지)이 띄운 실행의 표식 — 새로고침하면 바뀐다. 이전 화면이 남긴 실행을 가려 정리할 때 쓴다. */
 const PAGE_TOKEN = `page-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
@@ -26,7 +46,7 @@ export const isTauri = () => typeof window !== "undefined" && "__TAURI_INTERNALS
  */
 let localeSync: { lang: Locale; done: Promise<void> } | null = null;
 
-function invoke<T>(cmd: string, args?: InvokeArgs): Promise<T> {
+function invoke<T>(cmd: string, args?: InvokeArgs, options?: InvokeOptions): Promise<T> {
   const lang = getLocale();
   let sync = localeSync;
   if (sync?.lang !== lang) {
@@ -42,7 +62,7 @@ function invoke<T>(cmd: string, args?: InvokeArgs): Promise<T> {
       );
     localeSync = sync = next;
   }
-  return sync.done.then(() => rawInvoke<T>(cmd, args));
+  return sync.done.then(() => rawInvoke<T>(cmd, args, options));
 }
 
 export interface Probe {
@@ -151,7 +171,7 @@ export async function onDropPaths(handler: (e: DropEvent) => void): Promise<() =
         });
     });
   }
-  // 브라우저 데모: 실제 경로를 알 수 없어 폴더 이름으로 가짜 경로를 만든다.
+  // 브라우저 데모: 실제 경로를 알 수 없어 이름으로 가짜 경로를 만들고, 폴더인지 파일인지 기억해 둔다 (classifyDropped).
   let depth = 0;
   const hasFiles = (e: DragEvent) => !!e.dataTransfer && [...e.dataTransfer.types].includes("Files");
   const enter = (e: DragEvent) => {
@@ -181,7 +201,11 @@ export async function onDropPaths(handler: (e: DropEvent) => void): Promise<() =
     const names = [...(e.dataTransfer?.items ?? [])]
       .map((it) => it.webkitGetAsEntry?.())
       .filter((en): en is FileSystemEntry => !!en)
-      .map((en) => (en.isDirectory ? `C:\\demo\\${en.name}` : `C:\\demo`));
+      .map((en) => {
+        const path = `${DEMO_ROOT}\\${en.name}`;
+        demoDropped.set(path, en.isDirectory ? "dir" : "file");
+        return path;
+      });
     handler({ type: "drop", x: e.clientX, y: e.clientY, paths: names });
   };
   window.addEventListener("dragenter", enter);
@@ -196,11 +220,34 @@ export async function onDropPaths(handler: (e: DropEvent) => void): Promise<() =
   };
 }
 
+/** 데모 드롭이 만든 가짜 경로의 부모 폴더와, 그 경로가 폴더였는지 파일이었는지. */
+const DEMO_ROOT = "C:\\demo";
+const demoDropped = new Map<string, "dir" | "file">();
+
+type Classified = { path: string; kind: "dir" | "file" | "missing"; folder: string | null };
+
 /** 드롭한 경로 → 프로젝트 폴더 목록 (파일은 그 부모 폴더, 없는 경로는 제외). */
 export async function resolveFolders(paths: string[]): Promise<string[]> {
-  if (!isTauri()) return paths;
-  const list = await invoke<{ path: string; kind: string; folder: string | null }[]>("classify_paths", { paths });
+  if (!isTauri()) return [...new Set(paths.map((p) => (demoDropped.get(p) === "file" ? DEMO_ROOT : p)))];
+  const list = await invoke<Classified[]>("classify_paths", { paths });
   return list.map((x) => x.folder).filter((x): x is string => !!x);
+}
+
+/**
+ * 드롭한 경로를 폴더와 파일로 나눈다 — 폴더는 프로젝트로 열고, 파일은 첨부로 넣는다. 없는 경로는 뺀다.
+ * 데모: 드롭 때 기억해 둔 종류로 나누고, 모르는 경로는 폴더로 본다.
+ */
+export async function classifyDropped(paths: string[]): Promise<{ dirs: string[]; files: string[] }> {
+  if (!isTauri())
+    return {
+      dirs: paths.filter((p) => demoDropped.get(p) !== "file"),
+      files: paths.filter((p) => demoDropped.get(p) === "file"),
+    };
+  const list = await invoke<Classified[]>("classify_paths", { paths });
+  return {
+    dirs: list.filter((x) => x.kind === "dir").map((x) => x.path),
+    files: list.filter((x) => x.kind === "file").map((x) => x.path),
+  };
 }
 
 /** 지금 존재하는 폴더만 (실행 전 추가 폴더 점검). 확인 자체가 실패하면 그대로 돌려준다. */
@@ -272,6 +319,18 @@ export async function onAppClose(handler: () => Promise<void>, timeoutMs = 3000)
     offPage();
     offClose();
   };
+}
+
+/**
+ * 앱 창을 보고 있지 않은지 — 창 API 로 본다 (초점이 없거나 최소화). 데모(브라우저)면 null: document 로 판단한다.
+ * WebView2 는 창을 내리거나 다른 창 뒤로 가도 document.hasFocus()·visibilityState 를 그대로 "보는 중"으로 알린다.
+ */
+export async function windowInBackground(): Promise<boolean | null> {
+  if (!isTauri()) return null;
+  const { getCurrentWindow } = await import("@tauri-apps/api/window");
+  const win = getCurrentWindow();
+  const [focused, minimized] = await Promise.all([win.isFocused(), win.isMinimized()]);
+  return !focused || minimized;
 }
 
 export async function secretStatus(queries: { name: string; reveal: boolean }[]): Promise<SecretStatus[]> {
@@ -349,11 +408,20 @@ export async function searchChats(query: string, limit = 50): Promise<ChatHit[]>
 function demoSearchText(body: string): string {
   try {
     const parsed = JSON.parse(body) as {
-      conversations?: Record<string, { turns?: { prompt?: string; text?: string; label?: string }[] }>;
+      conversations?: Record<
+        string,
+        { turns?: { prompt?: string; text?: string; label?: string; attachments?: { name?: string }[] }[] }
+      >;
     };
     return Object.values(parsed.conversations ?? {})
       .flatMap((c) => c.turns ?? [])
-      .flatMap((t) => [...(t.label ? [t.label] : []), t.prompt ?? "", t.text ?? ""])
+      .flatMap((t) => [
+        ...(t.label ? [t.label] : []),
+        t.prompt ?? "",
+        t.text ?? "",
+        // 첨부 파일 이름으로도 찾는다
+        ...(Array.isArray(t.attachments) ? t.attachments.map((a) => a?.name ?? "") : []),
+      ])
       .join("\n");
   } catch {
     return "";
@@ -456,6 +524,163 @@ export async function installUpdate(onProgress?: (ratio: number | null) => void)
   }
   const { relaunch } = await import("@tauri-apps/plugin-process");
   await relaunch();
+}
+
+// ── 작업 폴더 분리 (git worktree) ─────────────────────────────
+// 오류는 글로 온다. 머리 표식: [no-git] git 미설치 · [not-git] 저장소 밖 · [gone] worktree 가 사라짐.
+
+/** 그 폴더를 분리할 수 있는지만 본다 (worktree 는 만들지 않는다). 못 하면 [no-git]·[not-git] 오류. */
+export async function workspaceProbe(source: string): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("workspace_probe", { source });
+}
+
+/** 그 대화·에이전트의 worktree 를 준비한다 (경로가 정해져 있어 CLI 세션이 다음 질문에도 이어진다). */
+export async function workspacePrepare(source: string, chatId: string, agentId: string): Promise<WorkspaceInfo> {
+  if (!isTauri()) return mockWorkspacePrepare(source, chatId, agentId);
+  return invoke<WorkspaceInfo>("workspace_prepare", { source, chatId, agentId });
+}
+
+/** 턴이 끝난 뒤 worktree 상태를 커밋으로 남기고 base 와 견줘 바뀐 파일을 돌려준다. */
+export async function workspaceCapture(root: string, base: string): Promise<WorkspaceCapture> {
+  if (!isTauri()) return mockWorkspaceCapture(root, base);
+  return invoke<WorkspaceCapture>("workspace_capture", { root, base });
+}
+
+/** base..head 의 통합 차이 (unified diff). 너무 길면 잘라서 truncated. */
+export async function workspaceDiff(root: string, base: string, head: string): Promise<WorkspaceDiff> {
+  if (!isTauri()) return mockWorkspaceDiff(root, base, head);
+  return invoke<WorkspaceDiff>("workspace_diff", { root, base, head });
+}
+
+/** base..head 의 변경을 원래 작업 폴더(source)에 적용한다. 충돌하면 지금 언어의 오류 글로 거절된다. */
+export async function workspaceApply(source: string, root: string, base: string, head: string): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("workspace_apply", { source, root, base, head });
+}
+
+/** 그 대화의 에이전트 worktree 를 모두 지금 원래 폴더 상태로 되돌린다. 맞춘 개수와 옮기지 못한 큰 새 파일. */
+export async function workspaceSync(source: string, chatId: string): Promise<WorkspaceSync> {
+  if (!isTauri()) return mockWorkspaceSync(source, chatId);
+  return invoke<WorkspaceSync>("workspace_sync", { source, chatId });
+}
+
+/** workspace_copies 한 번에 넘길 수 있는 대화 수 — src-tauri/src/workspace.rs 의 COPIES_LIMIT 와 같다. */
+export const COPIES_PER_CALL = 1000;
+
+/**
+ * 넘긴 대화 가운데 에이전트 작업 폴더(worktree)가 디스크에 실제로 있는 것의 id 만 돌려준다 — 대화를 지우기 전에
+ * "작업 폴더와 아직 적용하지 않은 변경도 함께 지워진다"고 알릴지 정할 때 쓴다. 물을 대화가 없으면 부르지 않는다.
+ * 대화가 아주 많은 프로젝트는 한 번에 넘길 수 있는 수만큼 나눠 묻는다.
+ */
+export async function workspaceCopies(chatIds: string[]): Promise<string[]> {
+  if (!chatIds.length) return [];
+  if (!isTauri())
+    return mockWorkspaceCopies(chatIds, (id) => demoChats.get(id) ?? demoStore()?.getItem(demoKey(id)) ?? null);
+  const found: string[] = [];
+  for (let i = 0; i < chatIds.length; i += COPIES_PER_CALL)
+    found.push(...(await invoke<string[]>("workspace_copies", { chatIds: chatIds.slice(i, i + COPIES_PER_CALL) })));
+  return found;
+}
+
+/** 지운 대화들의 worktree 를 지운다. 지운 개수. */
+export async function workspaceRemove(chatIds: string[]): Promise<number> {
+  if (!chatIds.length) return 0;
+  if (!isTauri()) return mockWorkspaceRemove(chatIds);
+  return invoke<number>("workspace_remove", { chatIds });
+}
+
+// ── 첨부 파일 ─────────────────────────────────────────────
+// 파일은 백엔드가 앱의 첨부 폴더로 복사해 두고, 그 사본 경로를 CLI 에 알려 준다.
+
+let attachRoot: Promise<string> | null = null;
+
+/** 앱의 첨부 폴더 (한 번 물어 기억한다). addDir 플래그를 받는 CLI 에 넘겨 샌드박스 안에서도 읽게 한다. */
+export function attachmentsDir(): Promise<string> {
+  if (!isTauri()) return Promise.resolve(DEMO_ATTACHMENTS_DIR);
+  attachRoot ??= invoke<string>("attachments_dir").catch((err) => {
+    attachRoot = null; // 실패는 기억하지 않는다 — 다음에 다시 묻는다
+    throw err;
+  });
+  return attachRoot;
+}
+
+/** 파일들을 첨부 폴더로 복사한다. 복사하지 못한 파일은 errors 에 (지금 언어의 글). */
+export async function attachFiles(paths: string[]): Promise<{ files: Attachment[]; errors: string[] }> {
+  if (!paths.length) return { files: [], errors: [] };
+  if (!isTauri()) return mockAttachFiles(paths);
+  return invoke<{ files: Attachment[]; errors: string[] }>("attach_files", { paths });
+}
+
+/** 붙여 넣은 이미지 바이트를 첨부 폴더에 파일로 저장한다. ext: 확장자 (점 없이, 예: png). */
+export async function savePastedImage(bytes: Uint8Array, ext: string): Promise<Attachment> {
+  if (!isTauri()) return mockSavePastedImage(bytes, ext);
+  return invoke<Attachment>("save_pasted_image", bytes, { headers: { "x-ext": ext } });
+}
+
+/** 보내지 않고 뺀 첨부의 사본을 지운다 (백엔드는 첨부 폴더 안의 파일만 지운다). 지운 개수. */
+export async function discardAttachments(paths: string[]): Promise<number> {
+  if (!paths.length) return 0;
+  if (!isTauri()) return mockDiscardAttachments(paths);
+  return invoke<number>("discard_attachments", { paths });
+}
+
+/**
+ * 어느 대화에서도 쓰지 않는 첨부 사본을 지운다 (앱을 켤 때 한 번). keep: 메모리에만 있는(아직 파일에 없는) 첨부 경로 —
+ * 저장된 대화 파일이 쓰는 첨부는 백엔드가 파일을 읽어 남긴다. 지운 첨부 칸(slot) 수. 데모는 복사하지 않으니 0.
+ */
+export async function attachmentsSweep(keep: string[]): Promise<number> {
+  if (!isTauri()) return 0;
+  return invoke<number>("attachments_sweep", { keep });
+}
+
+/** 첨부할 파일 여러 개 선택. 취소하면 []. */
+export async function pickFiles(): Promise<string[]> {
+  if (!isTauri()) {
+    const v = window.prompt(t("bridge.filesPrompt"), "");
+    return v
+      ? v
+          .split(";")
+          .map((x) => x.trim())
+          .filter(Boolean)
+      : [];
+  }
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const picked = await open({ directory: false, multiple: true });
+  return Array.isArray(picked) ? picked : typeof picked === "string" ? [picked] : [];
+}
+
+/** 파일 탐색기(Finder)에서 그 파일·폴더를 보여 준다. 데모에서는 아무것도 하지 않는다. */
+export async function revealPath(path: string): Promise<void> {
+  if (!isTauri()) return;
+  const { revealItemInDir } = await import("@tauri-apps/plugin-opener");
+  await revealItemInDir(path);
+}
+
+// ── OS 알림 ───────────────────────────────────────────────
+/** 알림 권한 — 처음 보낼 때 한 번만 묻고 결과를 기억한다 (거절하면 다시 묻지 않는다). */
+let notifyAllowed: Promise<boolean> | null = null;
+
+/**
+ * OS 알림을 띄운다. 보냈으면 true. 권한이 없거나 거절했으면 조용히 false.
+ * 데모(브라우저): 이미 허용된 경우에만 Web Notification 으로 띄우고, 권한을 묻지는 않는다.
+ */
+export async function osNotify(title: string, body: string): Promise<boolean> {
+  if (!isTauri()) {
+    if (typeof Notification === "undefined" || Notification.permission !== "granted") return false;
+    new Notification(title, { body });
+    return true;
+  }
+  try {
+    const mod = await import("@tauri-apps/plugin-notification");
+    notifyAllowed ??= (async () =>
+      (await mod.isPermissionGranted()) || (await mod.requestPermission()) === "granted")().catch(() => false);
+    if (!(await notifyAllowed)) return false;
+    mod.sendNotification({ title, body });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** 앱 버전 (설정·업데이트 안내에 표시). */

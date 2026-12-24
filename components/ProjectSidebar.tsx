@@ -37,6 +37,8 @@ import { useNow } from "@/lib/useNow";
 import { BROADCAST_INPUT_ID } from "./Composer";
 import { fullTime, monogram, oneLine, relativeTime, shortPath } from "./projectFormat";
 import { AppMark, Button, IconButton, fieldClass } from "./ui";
+import { useWorktreeLoss } from "./useWorktreeLoss";
+import { WorktreeLossNote } from "./WorktreeLossNote";
 
 /** 이보다 좁은 창에서는 (사용자가 정해 두지 않았다면) 사이드바를 레일로 접어 답변 칸에 폭을 내준다. */
 const NARROW = "(max-width: 1279px)";
@@ -942,6 +944,8 @@ function ProjectRow({
   };
   const extra = p.dirs.length - 1;
   const count = summary?.chats ?? 0;
+  // 함께 지워질 대화 가운데 에이전트 작업 폴더를 쓴 것이 있으면 확인에 한 줄을 덧붙인다 (확인이 열려 있을 때만 본다).
+  const worktreeLoss = useWorktreeLoss({ projectId: p.id }, mode === "confirm");
   // 이 프로젝트의 어느 대화든 답을 받는 중인지 — 다른 프로젝트로 옮겨 가 있어도 뒤에서 계속 받는다.
   const running = !!summary?.running;
   // 지금 있는 자리를 알리는 밝은 면은 한 줄뿐: 대화 목록이 펴져 있으면 열린 대화 줄이 받고, 접혀 있으면 이 줄이 받는다.
@@ -1022,20 +1026,23 @@ function ProjectRow({
           <p id={`${ids}-desc`} className="mt-0.5 text-xs leading-[18px] break-keep text-fg-3">
             {t("sidebar.removeNote")}
             {count > 0 && tn("common.chatsDeleted", count)}
+            <WorktreeLossNote loss={worktreeLoss} className="text-fg-2" />
           </p>
           <div className="mt-2 flex gap-1.5">
             <Button
               size="sm"
               variant="danger"
               autoFocus
-              onClick={() => {
-                removeProject(p.id);
-                // 그 사이 응답이 시작돼 스토어가 거절했으면 줄이 남아 있다 — 그 줄로 돌아간다.
-                const gone = !useApp.getState().projects.some((x) => x.id === p.id);
-                if (!gone) return backToRow();
-                onMode("view");
-                if (neighbor) focusRow(projectKey(neighbor));
-              }}
+              onClick={() =>
+                worktreeLoss.confirm(() => {
+                  removeProject(p.id);
+                  // 그 사이 응답이 시작돼 스토어가 거절했으면 줄이 남아 있다 — 그 줄로 돌아간다.
+                  const gone = !useApp.getState().projects.some((x) => x.id === p.id);
+                  if (!gone) return backToRow();
+                  onMode("view");
+                  if (neighbor) focusRow(projectKey(neighbor));
+                })
+              }
             >
               {t("common.removeFromList")}
             </Button>
@@ -1221,6 +1228,8 @@ function ChatRow({
     [chat.id],
   );
   const ids = useId();
+  // 폴더 분리로 실행한 대화면 에이전트 작업 폴더와 적용하지 않은 변경도 함께 지워진다 — 확인에 한 줄을 덧붙인다.
+  const worktreeLoss = useWorktreeLoss({ chatId: chat.id }, mode === "confirm");
   const key = chatKey(chat.id);
   /** 이름 바꾸기·지우기 확인을 키보드로 끝냈을 때, 사라진 입력 대신 이 줄로 포커스를 돌려준다. */
   const backToRow = () => {
@@ -1300,20 +1309,23 @@ function ChatRow({
           </p>
           <p id={`${ids}-desc`} className="mt-0.5 text-xs leading-[18px] break-keep text-fg-3">
             {t("sidebar.deleteNote")}
+            <WorktreeLossNote loss={worktreeLoss} className="text-fg-2" />
           </p>
           <div className="mt-2 flex gap-1.5">
             <Button
               size="sm"
               variant="danger"
               autoFocus
-              onClick={() => {
-                deleteChat(chat.id);
-                // 그 사이 응답이 시작돼 스토어가 거절했으면 줄이 남아 있다 — 그 줄로 돌아간다.
-                const gone = !useApp.getState().chats.some((x) => x.id === chat.id);
-                if (!gone) return backToRow();
-                onMode("view");
-                focusRow(neighbor);
-              }}
+              onClick={() =>
+                worktreeLoss.confirm(() => {
+                  deleteChat(chat.id);
+                  // 그 사이 응답이 시작돼 스토어가 거절했으면 줄이 남아 있다 — 그 줄로 돌아간다.
+                  const gone = !useApp.getState().chats.some((x) => x.id === chat.id);
+                  if (!gone) return backToRow();
+                  onMode("view");
+                  focusRow(neighbor);
+                })
+              }
             >
               {t("sidebar.deleteChat")}
             </Button>

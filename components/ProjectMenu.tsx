@@ -7,6 +7,8 @@ import { pickFolders } from "@/lib/bridge";
 import { rich, tn, useT } from "@/lib/i18n";
 import { projectRunning, useApp } from "@/lib/store";
 import { Button, fieldClass, floatClass } from "./ui";
+import { useWorktreeLoss } from "./useWorktreeLoss";
+import { WorktreeLossNote } from "./WorktreeLossNote";
 
 const OPEN_EVENT = "multi-chat:open-project-menu";
 
@@ -40,6 +42,8 @@ export function ProjectMenu() {
   const opener = useRef<HTMLElement | null>(null);
   const ids = useId();
   const active = projects.find((p) => p.id === activeId);
+  // 함께 지워질 대화 가운데 에이전트 작업 폴더를 쓴 것이 있으면 제거 확인에 한 줄을 덧붙인다 (확인이 열려 있을 때만 본다).
+  const worktreeLoss = useWorktreeLoss({ projectId: activeId ?? "" }, open && confirming);
 
   /** 동작 뒤 포커스를 받던 요소가 사라졌으면 selector 요소(없으면 패널)로 옮긴다. */
   const keepFocus = (selector?: string) =>
@@ -260,15 +264,18 @@ export function ProjectMenu() {
               <p id={`${ids}-remove`} className="min-w-0 flex-1 text-xs leading-[18px] break-keep text-fg-2">
                 {t("pmenu.removeNote")}
                 {chatCount > 0 && tn("common.chatsDeleted", chatCount)}
+                <WorktreeLossNote loss={worktreeLoss} />
               </p>
               <Button
                 size="sm"
                 variant="danger"
                 autoFocus
-                onClick={() => {
-                  setOpen(false);
-                  removeProject(active.id);
-                }}
+                onClick={() =>
+                  worktreeLoss.confirm(() => {
+                    setOpen(false);
+                    removeProject(active.id);
+                  })
+                }
               >
                 {t("pmenu.remove")}
               </Button>

@@ -5,9 +5,10 @@
  * 그 질문 뒤에 한 에이전트에게만 이어서 물은 것. 시간 순서를 그대로 따른다.
  */
 import type { ChatSession } from "./chats";
-import { formatNumber, t as tr } from "./i18n";
+import { formatNumber, t as tr, tn } from "./i18n";
 import type { Round, Turn } from "./store";
 import { safeSlice } from "./text";
+import type { Attachment } from "./tools";
 
 export interface ExportInput {
   title: string;
@@ -44,6 +45,9 @@ interface RoundItem {
   at: number;
   prompt: string;
   best?: string;
+  /** 서로 검토 라운드인지. */
+  review?: boolean;
+  attachments?: Attachment[];
   /** 답한 에이전트 순서. */
   agentIds: string[];
   answers: Map<string, Turn>;
@@ -74,9 +78,26 @@ function answerBody(t: Turn): string {
   return out.join("\n\n");
 }
 
-function answerBlock(heading: string, t: Turn): string {
-  return [heading, metaLine(t), answerBody(t)].filter(Boolean).join("\n\n");
+/** 바뀐 파일 목록에 적는 최대 수 — 나머지는 "외 n개". */
+const CHANGED_MAX = 10;
+
+/** 작업 폴더 분리로 실행한 턴에서 바뀐 파일 한 줄 (없으면 빈 글). */
+function changedLine(t: Turn): string {
+  const files = t.workspace?.files;
+  if (!files?.length) return "";
+  const shown = files.slice(0, CHANGED_MAX).map((f) => code(f.path));
+  if (files.length > CHANGED_MAX) shown.push(tr("common.more", { n: files.length - CHANGED_MAX }));
+  const applied = t.workspace?.appliedAt ? tr("export.applied") : "";
+  return `_${tn("export.changed", files.length, { files: shown.join(", ") })}${applied}_`;
 }
+
+function answerBlock(heading: string, t: Turn): string {
+  return [heading, metaLine(t), answerBody(t), changedLine(t)].filter(Boolean).join("\n\n");
+}
+
+/** 질문에 함께 보낸 첨부 이름 한 줄 (없으면 빈 글). */
+const attachmentsLine = (list: Attachment[] | undefined) =>
+  list?.length ? tr("export.attachments", { names: list.map((a) => code(a.name)).join(", ") }) : "";
 
 /** 긴 프롬프트를 앱이 만든 턴("합쳐 정리하기")은 표시말만 적는다. */
 const questionOf = (t: Turn) => (t.label ? `${t.label}\n${tr("export.synthNote")}` : t.prompt);
@@ -101,8 +122,11 @@ export function chatToMarkdown(input: ExportInput): string {
         item = {
           kind: "round",
           at: r?.startedAt ?? t.startedAt,
-          prompt: r?.prompt ?? t.prompt,
+          // 라운드 기록이 밀려났으면 턴에서 되살린다 — 앱이 만든 긴 프롬프트(서로 검토)는 표시말로.
+          prompt: r?.prompt ?? t.label ?? t.prompt,
           best: r?.best,
+          review: r?.kind === "review",
+          attachments: r?.attachments ?? t.attachments,
           agentIds: [],
           answers: new Map(),
           followUps: [],
@@ -147,7 +171,7 @@ export function chatToMarkdown(input: ExportInput): string {
     [
       `${level} ${tr("export.followUp", { name: agentName(t.agentId) })}`,
       quote(questionOf(t)),
-      [metaLine(t), answerBody(t)].filter(Boolean).join("\n\n"),
+      [metaLine(t), answerBody(t), changedLine(t)].filter(Boolean).join("\n\n"),
     ].join("\n\n");
 
   const sections: string[] = [];
@@ -155,6 +179,9 @@ export function chatToMarkdown(input: ExportInput): string {
     sections.push([tr("export.soloSection"), ...before.map((t) => followBlock(t, "###"))].join("\n\n"));
   ordered.forEach((r, i) => {
     const parts = [tr("export.question", { n: i + 1 }), quote(r.prompt)];
+    if (r.review) parts.push(tr("export.reviewNote"));
+    const attached = attachmentsLine(r.attachments);
+    if (attached) parts.push(attached);
     for (const id of r.agentIds) {
       const t = r.answers.get(id)!;
       parts.push(answerBlock(`### ${agentName(id)}${r.best === id ? tr("export.best") : ""}`, t));

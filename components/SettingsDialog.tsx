@@ -961,6 +961,9 @@ function AboutPane() {
   const t = useT();
   const language = useApp((s) => s.settings.language) ?? "auto";
   const setLanguage = useApp((s) => s.setLanguage);
+  // 완료 알림은 기본으로 켜져 있다 (설정에 값이 없으면 켬).
+  const notify = useApp((s) => s.settings.notify !== false);
+  const setNotify = useApp((s) => s.setNotify);
   const version = useUpdate((s) => s.version);
   const info = useUpdate((s) => s.info);
   const check = useUpdate((s) => s.check);
@@ -1043,6 +1046,14 @@ function AboutPane() {
             ]}
           />
         </div>
+
+        <h4 className="mt-8 text-[13px] font-semibold text-fg">{t("about.notify")}</h4>
+        <p className="mt-1.5 text-[13px] leading-5 break-keep text-fg-3">{t("about.notifyNote")}</p>
+        {/* 글을 눌러도 켜고 끌 수 있게 label 로 묶는다 (스위치의 이름은 같은 글이다). */}
+        <label className="mt-4 flex w-fit cursor-pointer items-center gap-3">
+          <Switch checked={notify} onChange={setNotify} label={t("about.notifyLabel")} />
+          <span className="text-[13px] leading-5 break-keep text-fg">{t("about.notifyLabel")}</span>
+        </label>
 
         <h4 className="mt-8 text-[13px] font-semibold text-fg">{t("about.update")}</h4>
         <p className="mt-1.5 text-[13px] leading-5 break-keep text-fg-3">{t("about.updateNote")}</p>

@@ -24,6 +24,11 @@ export interface BuildOpts {
   env?: string[];
   /** 프로젝트의 추가 폴더 (작업 폴더 제외). addDirFlag 가 있는 에이전트만 인자로 받는다. */
   addDirs?: string[];
+  /**
+   * 첨부한 이미지의 절대 경로. 이미지를 인자로 받는 CLI(Codex 의 --image)만 쓴다 —
+   * 다른 에이전트는 프롬프트 머리말의 첨부 목록과 addDirs 로 파일을 직접 읽는다.
+   */
+  images?: string[];
 }
 
 /** 에이전트가 읽는 환경 변수 (API 키·엔드포인트). 값은 OS 자격 증명 저장소에 보관된다. */
@@ -213,6 +218,9 @@ export const PRESETS: AgentDef[] = [
     env: [keyOf("CODEX_API_KEY", "env.codexLabel", "env.codexHint")],
     addDirFlag: "--add-dir",
     // exec 옵션은 반드시 `resume` 서브커맨드보다 앞. 프롬프트는 `-` 로 stdin.
+    // 첨부 이미지는 `--image=<경로>` 로 `-` 바로 앞에 (이어 묻기면 `resume <id>` 뒤) 둔다 — `-i` 는 값을 여러 개
+    // 받는 옵션이라 띄어 쓰면 뒤따르는 `-` 까지 이미지 경로로 삼켜 버린다. 값은 쉼표로도 나누므로(codex 0.169 확인)
+    // 쉼표가 든 경로는 넘기지 않는다 — 그 이미지는 프롬프트 머리말(첨부 목록)로만 알린다.
     build: (o) => ({
       args: [
         "exec",
@@ -224,6 +232,7 @@ export const PRESETS: AgentDef[] = [
         ...opt(o.permission === "full", "--dangerously-bypass-approvals-and-sandbox"),
         ...o.extraArgs,
         ...opt(o.sessionId, "resume", o.sessionId!),
+        ...(o.images ?? []).filter((p) => !p.includes(",")).map((p) => `--image=${p}`),
         "-",
       ],
       stdin: o.prompt,

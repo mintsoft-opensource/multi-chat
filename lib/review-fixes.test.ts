@@ -2,7 +2,9 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { pathKey, splitDirsForFlag } from "./projects";
 import { computeRace } from "./race";
 import { allAgents, type CustomAgent } from "./agents";
+import { createParser } from "./parsers";
 import {
+  applyEvent,
   runningChatIds,
   summarizeProjects,
   useApp,
@@ -52,6 +54,45 @@ beforeEach(() => {
     cwd: null,
     toasts: [],
     selected: ["claude", "codex"],
+  });
+});
+
+describe("턴 오류 쌓기", () => {
+  const feed = (lines: unknown[]) => {
+    const parse = createParser("codex");
+    return lines.flatMap((l) => parse(JSON.stringify(l))).reduce(applyEvent, { ...turn("t", "running"), text: "" });
+  };
+  const limit = "You've hit your usage limit. Upgrade to Pro or try again at Dec 27th, 2026 9:00 AM.";
+
+  it("Codex 가 같은 오류를 error 와 turn.failed 로 두 번 보내도 한 줄만 남긴다", () => {
+    expect(feed([{ type: "error", message: limit }, { type: "turn.failed", error: { message: limit } }]).error).toBe(
+      limit,
+    );
+  });
+
+  it("다른 오류는 줄을 바꿔 이어 쌓고, 바로 앞과 같을 때만 건너뛴다", () => {
+    const t = feed([
+      { type: "error", message: "stream disconnected" },
+      { type: "error", message: limit },
+      { type: "turn.failed", error: { message: limit } },
+      { type: "error", message: "stream disconnected" },
+    ]);
+    expect(t.error).toBe(`stream disconnected\n${limit}\nstream disconnected`);
+  });
+
+  it("여러 줄 오류 뒤에 그 마지막 줄과 같은 다른 오류가 오면 버리지 않는다 — 바로 앞 오류 글 전체와 같을 때만 건너뛴다", () => {
+    const multi = "stream error: connection reset\nretrying";
+    const t = feed([
+      { type: "error", message: multi },
+      { type: "error", message: "retrying" },
+      { type: "turn.failed", error: { message: "retrying" } },
+    ]);
+    expect(t.error).toBe(`${multi}\nretrying`);
+  });
+
+  it("턴마다 새 파서 — 앞 턴에 낸 오류라도 다음 턴에는 다시 남긴다", () => {
+    expect(feed([{ type: "error", message: limit }]).error).toBe(limit);
+    expect(feed([{ type: "error", message: limit }]).error).toBe(limit);
   });
 });
 

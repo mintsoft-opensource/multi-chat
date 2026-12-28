@@ -52,6 +52,22 @@ describe("프리셋 인자", () => {
     expect(r.stdin).toBe("hi\nthere");
   });
 
+  it("codex: 읽기 전용은 -s read-only 로 넘기고, 추가 인자로 샌드박스를 정했으면 넘기지 않는다", () => {
+    const args = (o: Partial<BuildOpts>) => preset("codex").build(opts(o)).args;
+    const base = ["exec", "--json", "--skip-git-repo-check"];
+    expect(args({})).toEqual([...base, "-s", "read-only", "-"]);
+    expect(args({ sessionId: "t1" })).toEqual([...base, "-s", "read-only", "resume", "t1", "-"]);
+    expect(args({ permission: "edit" })).toEqual([...base, "-s", "workspace-write", "-"]);
+    for (const extraArgs of [
+      ["-s", "workspace-write"],
+      ["--sandbox=workspace-write"],
+      ["-c", 'sandbox_mode="workspace-write"'],
+      ["--dangerously-bypass-approvals-and-sandbox"],
+    ])
+      expect(args({ extraArgs })).toEqual([...base, ...extraArgs, "-"]);
+    expect(args({ extraArgs: ["-c", "x=1"] })).toEqual([...base, "-s", "read-only", "-c", "x=1", "-"]);
+  });
+
   it("codex: 쉼표가 든 이미지 경로는 --image= 로 넘기지 않는다 (codex 가 값을 쉼표로 나눈다)", () => {
     const r = preset("codex").build(
       opts({ sessionId: "t1", images: ["C:\\att\\a.png", "C:\\att\\b,c.png", "C:\\att\\d.png"] }),

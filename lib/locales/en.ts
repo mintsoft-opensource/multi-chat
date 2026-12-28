@@ -126,7 +126,7 @@ export const en: Record<keyof typeof ko, string> = {
   // ── 권한·상단 바 ──
   "perm.safe": "Read-only",
   "perm.safeDesc":
-    "Follows the CLI's default confirmation before editing files or running commands (mostly denied, since it runs non-interactively).",
+    "Follows the CLI's default confirmation before editing files or running commands (mostly denied, since it runs non-interactively). Codex runs in its read-only sandbox.",
   "perm.edit": "Allow edits",
   "perm.editDesc": "Automatically approves file edits in the working folder and the project's extra folders.",
   "perm.full": "Approve all",

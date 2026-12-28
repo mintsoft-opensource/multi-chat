@@ -187,6 +187,11 @@ export function promptCost(prompt: string, platform: string): number {
 }
 const opt = (cond: unknown, ...items: string[]) => (cond ? items : []);
 
+/** 추가 인자가 Codex 의 샌드박스를 직접 정하는지 (`-s x`·`-sx`·`--sandbox[=x]`·승인 없이 실행·`sandbox_mode=` 설정). */
+const setsCodexSandbox = (a: string) =>
+  /^(?:-s|--sandbox(?:=|$)|--approve-for-me$|--full-auto$|--dangerously-bypass-approvals-and-sandbox$|--yolo$)/.test(a) ||
+  /^(?:-c|--config=)?sandbox_mode\s*=/.test(a);
+
 export const PRESETS: AgentDef[] = [
   {
     id: "claude",
@@ -251,6 +256,9 @@ export const PRESETS: AgentDef[] = [
         "--skip-git-repo-check",
         ...dirFlags("--add-dir", o.addDirs),
         ...opt(o.model, "-m", o.model!),
+        // 읽기 전용도 분명히 넘긴다 — 빼면 사용자 config.toml 의 sandbox_mode(쓰기 허용일 수 있다)를 따른다.
+        // 추가 인자로 샌드박스를 직접 정했으면 그것을 따른다 (`-s` 를 두 번 쓰면 codex 가 거절한다).
+        ...opt(o.permission === "safe" && !o.extraArgs.some(setsCodexSandbox), "-s", "read-only"),
         ...opt(o.permission === "edit", "-s", "workspace-write"),
         ...opt(o.permission === "full", "--dangerously-bypass-approvals-and-sandbox"),
         ...o.extraArgs,

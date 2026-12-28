@@ -1136,17 +1136,18 @@ function ProjectRow({
             aria-label={t(open ? "sidebar.collapseChatsAria" : "sidebar.expandChatsAria", { name: p.name })}
             title={open ? t("sidebar.collapseChats") : t("sidebar.expandChats")}
             onClick={() => onOpen(!open)}
-            className="absolute top-[7px] left-1 inline-flex size-5 items-center justify-center rounded text-fg-3 -outline-offset-2 hover:bg-raised-2 hover:text-fg"
+            className="absolute top-[5px] left-0.5 inline-flex size-6 items-center justify-center rounded text-fg-3 -outline-offset-2 hover:bg-raised-2 hover:text-fg"
           >
             <ChevronRight className={clsx("size-3.5 transition-transform duration-[120ms]", open && "rotate-90")} />
           </button>
         )}
         <span className="absolute top-1.5 right-1.5 flex opacity-0 group-hover:opacity-100 group-has-[:focus-visible]:opacity-100">
-          <RowAction label={t("sidebar.renameF2")} onClick={() => onMode("rename")}>
+          <RowAction label={t("sidebar.renameF2")} name={p.name} onClick={() => onMode("rename")}>
             <Pencil />
           </RowAction>
           <RowAction
             label={removeBlocked ? removeLabel : `${removeLabel} (Delete)`}
+            name={p.name}
             disabled={removeBlocked}
             onClick={() => onMode("confirm")}
           >
@@ -1404,15 +1405,17 @@ function ChatRow({
       <span className="absolute top-1 right-1.5 flex opacity-0 group-hover:opacity-100 group-has-[:focus-visible]:opacity-100">
         <RowAction
           label={t("sidebar.exportMd", { key: isMac ? "⌘E" : "Ctrl+E" })}
+          name={title}
           onClick={() => void exportChat(chat.id)}
         >
           <FileDown />
         </RowAction>
-        <RowAction label={t("sidebar.renameF2")} onClick={() => onMode("rename")}>
+        <RowAction label={t("sidebar.renameF2")} name={title} onClick={() => onMode("rename")}>
           <Pencil />
         </RowAction>
         <RowAction
           label={running ? deleteLabel : `${deleteLabel} (Delete)`}
+          name={title}
           disabled={running}
           onClick={() => onMode("confirm")}
         >
@@ -1426,11 +1429,14 @@ function ChatRow({
 /** 줄 위에 떠 있는 동작 버튼. 마우스용이라 Tab 자리는 차지하지 않는다 (키보드는 F2·Delete·Ctrl+E). */
 function RowAction({
   label,
+  name,
   onClick,
   disabled,
   children,
 }: {
   label: string;
+  /** 어느 줄의 단추인지 — 화면 낭독기에는 줄마다 같은 이름으로 들리지 않게 함께 읽힌다. */
+  name: string;
   onClick: () => void;
   disabled?: boolean;
   children: ReactNode;
@@ -1439,7 +1445,7 @@ function RowAction({
     <button
       type="button"
       tabIndex={-1}
-      aria-label={label}
+      aria-label={`${name} — ${label}`}
       title={label}
       disabled={disabled}
       onClick={onClick}

@@ -200,7 +200,8 @@ export function Switch({
       disabled={disabled}
       onClick={() => onChange(!checked)}
       className={clsx(
-        "relative inline-flex h-[18px] w-8 shrink-0 items-center rounded-full transition-colors duration-[120ms]",
+        // before: 보이는 크기는 그대로 두고 눌리는 자리만 24px 넘게 넓힌다.
+        "relative inline-flex h-[18px] w-8 shrink-0 items-center rounded-full transition-colors duration-[120ms] before:absolute before:-inset-1",
         disabled
           ? "cursor-not-allowed bg-raised shadow-[inset_0_0_0_1px_var(--color-line)]"
           : checked
@@ -302,6 +303,9 @@ export function Dialog({
     const onKey = (e: KeyboardEvent) => {
       if (dialogStack.at(-1) !== token) return;
       if (e.key === "Escape") {
+        // 안에서 Esc 를 먼저 쓰는 자리(쓰던 값 지우기·확인 줄 접기)는 그쪽에 맡긴다 — 대화상자까지 닫지 않게.
+        const at = document.activeElement;
+        if (panel?.contains(at) && at?.closest("[data-own-escape]")) return;
         e.stopPropagation();
         closeRef.current();
         return;
@@ -356,6 +360,9 @@ export function Dialog({
     </div>
   );
 }
+
+/** 대화상자가 열려 있는지 (앱 전체 단축키가 그 뒤의 화면을 움직이지 않게). */
+export const dialogOpen = () => dialogStack.length > 0;
 
 /** 떠 있는 면(popover · 토스트)의 공통 외곽. */
 export const floatClass =

@@ -192,6 +192,8 @@ const setsCodexSandbox = (a: string) =>
   /^(?:-s|--sandbox(?:=|$)|--approve-for-me$|--full-auto$|--dangerously-bypass-approvals-and-sandbox$|--yolo$)/.test(a) ||
   /^(?:-c|--config=)?sandbox_mode\s*=/.test(a);
 
+const FULL_CODEX = "--dangerously-bypass-approvals-and-sandbox";
+
 export const PRESETS: AgentDef[] = [
   {
     id: "claude",
@@ -258,9 +260,9 @@ export const PRESETS: AgentDef[] = [
         ...opt(o.model, "-m", o.model!),
         // 읽기 전용도 분명히 넘긴다 — 빼면 사용자 config.toml 의 sandbox_mode(쓰기 허용일 수 있다)를 따른다.
         // 추가 인자로 샌드박스를 직접 정했으면 그것을 따른다 (`-s` 를 두 번 쓰면 codex 가 거절한다).
-        ...opt(o.permission === "safe" && !o.extraArgs.some(setsCodexSandbox), "-s", "read-only"),
-        ...opt(o.permission === "edit", "-s", "workspace-write"),
-        ...opt(o.permission === "full", "--dangerously-bypass-approvals-and-sandbox"),
+        ...(o.extraArgs.some(setsCodexSandbox)
+          ? []
+          : { safe: ["-s", "read-only"], edit: ["-s", "workspace-write"], full: [FULL_CODEX] }[o.permission]),
         ...o.extraArgs,
         ...opt(o.sessionId, "resume", o.sessionId!),
         ...(o.images ?? []).filter((p) => !p.includes(",")).map((p) => `--image=${p}`),
@@ -615,6 +617,16 @@ export function customToDef(c: CustomAgent): AgentDef {
       return { args: [...args, ...o.extraArgs], stdin: usesPrompt ? null : o.prompt };
     },
   };
+}
+
+/**
+ * 앱의 권한 단계가 이 CLI 의 명령을 바꾸는지. 아니면 "읽기 전용"을 골라도 CLI 자신의 설정대로 돈다 (비대화형 실행에서
+ * 편집·명령을 기본으로 허용하는 CLI 도 있다) — 화면이 그렇다고 알린다.
+ */
+export function honorsPermission(def: AgentDef): boolean {
+  const args = (permission: Permission) =>
+    def.build({ prompt: "", sessionId: null, model: null, permission, extraArgs: [] }).args.join("\0");
+  return args("safe") !== args("full");
 }
 
 /** 환경 변수 이름 규칙 (백엔드와 같음). */

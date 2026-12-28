@@ -4,14 +4,15 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import clsx from "clsx";
 import { ArrowUp, CircleX, Eraser, Maximize2, Minimize2, Square, Star } from "lucide-react";
 import type { AgentDef } from "@/lib/agents";
-import { useT, type MessageKey } from "@/lib/i18n";
+import { tn, useT, type MessageKey } from "@/lib/i18n";
 import { isFinished, roundTurn, type Race } from "@/lib/race";
 import { convOf, isBusy, useApp, type Turn } from "@/lib/store";
 import { fmtSec, useNow } from "@/lib/useNow";
 import { AgentAlertBadge, useAgentAlerts } from "./AgentAlertBadge";
+import { applyProgress } from "./changePick";
 import { PromptBox } from "./PromptBox";
 import { TurnView } from "./TurnView";
-import { AgentTip, IconButton, agentVars, floatClass } from "./ui";
+import { AgentTip, Button, IconButton, agentVars, floatClass } from "./ui";
 import { PanelTest } from "./RoundTests";
 import { PanelChanges } from "./WorkspaceChanges";
 
@@ -19,7 +20,7 @@ function StatusLabel({ status, elapsed }: { status?: string; elapsed: number }) 
   const t = useT();
   if (status === "running")
     return <span className="text-xs text-fg tabular-nums">{t("panel.answering", { time: fmtSec(elapsed) })}</span>;
-  if (status === "done") return <span className="text-xs text-fg-3 tabular-nums">{fmtSec(elapsed)}</span>;
+  if (status === "done") return <span className="text-xs text-fg-3 tabular-nums @max-[400px]/panel:sr-only">{fmtSec(elapsed)}</span>;
   if (status === "error")
     return (
       <span className="flex items-center gap-1 text-xs font-medium text-danger">
@@ -57,7 +58,13 @@ function InfoPopover({
     ["info.session", conv?.sessionId ?? (def.resume ? t("info.noSession") : t("info.noResume"))],
   ];
   return (
-    <div className={clsx("group/info min-w-0", anchor === "self" && "relative")}>
+    <div
+      className={clsx(
+        "group/info",
+        // 좁은 칸에서도 이름은 알아볼 만큼 남긴다 — 다른 조각이 먼저 줄어든다.
+        anchor === "self" ? "relative min-w-0" : "min-w-[4.75rem]",
+      )}
+    >
       {children}
       <div
         role="tooltip"
@@ -108,6 +115,9 @@ export function AgentPanel({
   const [scrolled, setScrolled] = useState(false);
   const busy = isBusy(conv);
   const now = useNow(busy);
+  // 비우기 확인 — 물은 뒤 답이 바뀌면(다른 대화로 옮김 등) 저절로 접히게 마지막 턴에 묶는다.
+  const [clearing, setClearing] = useState<string | null>(null);
+  const eraser = useRef<HTMLButtonElement>(null);
   const last = conv.turns.at(-1);
   const alert = useAgentAlerts()[def.id];
 
@@ -118,7 +128,7 @@ export function AgentPanel({
   useEffect(() => {
     const el = scroller.current;
     if (el && pinned.current) el.scrollTop = el.scrollHeight;
-  }, [last?.text, last?.activities.length, last?.status, last?.test?.status, last?.test?.startedAt, conv.turns.length]);
+  }, [last?.text, last?.activities.length, last?.status, last?.test?.status, last?.test?.startedAt, last?.workspace, conv.turns.length]);
 
   // '좋은 답'은 여러 에이전트에게 물은 질문의 끝난 답변에만 표시한다 (다시 시도했으면 마지막 시도가 그 답).
   const bestOf = (t: Turn): "on" | "off" | undefined => {
@@ -231,7 +241,9 @@ export function AgentPanel({
           <IconButton
             label={t("panel.clear", { name: def.name })}
             disabled={busy || !conv.turns.length}
-            onClick={() => resetConversation(def.id)}
+            aria-expanded={!!last && clearing === last.id}
+            ref={eraser}
+            onClick={() => setClearing((v) => (v === last?.id ? null : (last?.id ?? null)))}
           >
             <Eraser />
           </IconButton>
@@ -243,6 +255,53 @@ export function AgentPanel({
           </IconButton>
         </span>
       </header>
+
+      {last && clearing === last.id && !busy && (
+        // 답변·세션·변경 기록이 함께 사라지고 되돌릴 수 없다 — 대화 지우기처럼 그 자리에서 한 번 묻는다.
+        <div
+          role="group"
+          aria-label={t("panel.clearTitle")}
+          onKeyDown={(e) => {
+            if (e.key !== "Escape") return;
+            e.stopPropagation();
+            setClearing(null);
+            eraser.current?.focus();
+          }}
+          className="flex shrink-0 flex-wrap items-center justify-end gap-x-3 gap-y-2 border-b border-line bg-raised py-2 pr-2 pl-5"
+        >
+          <p className="min-w-0 flex-1 basis-[20ch] text-[13px] leading-5 break-keep text-fg">
+            {tn("panel.clearConfirm", conv.turns.length, { name: def.name })}
+            {conv.turns.some((x) => x.workspace && applyProgress(x.workspace).rest.length > 0) && (
+              <span className="block text-danger-fg">{t("panel.clearUnapplied")}</span>
+            )}
+          </p>
+          <span className="flex shrink-0 gap-1.5">
+            <Button
+              size="sm"
+              variant="danger"
+              onClick={(e) => {
+                const panel = e.currentTarget.closest("[data-panel]");
+                setClearing(null);
+                resetConversation(def.id);
+                requestAnimationFrame(() => panel?.querySelector("textarea")?.focus());
+              }}
+            >
+              {t("panel.clearDo")}
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              autoFocus
+              onClick={() => {
+                setClearing(null);
+                eraser.current?.focus();
+              }}
+            >
+              {t("common.cancel")}
+            </Button>
+          </span>
+        </div>
+      )}
 
       <div
         ref={scroller}
@@ -268,7 +327,8 @@ export function AgentPanel({
                 key={turn.id}
                 turn={turn}
                 def={def}
-                now={now}
+                // 끝난 턴에는 시각이 필요 없다 — 다른 칸이 답하는 동안 지난 답변까지 다시 그리지 않게 (TurnView 는 memo).
+                now={turn.status === "running" ? now : 0}
                 first={i === 0}
                 // 지금 질문은 위 질문 띠에 크게 나와 있다 — 첫 턴이면 칸 안에서 되풀이하지 않는다.
                 hidePrompt={i === 0 && !!race && turn.roundId === race.round.id}
@@ -283,7 +343,7 @@ export function AgentPanel({
       {/* 이 에이전트에게만: 상자 없는 입력줄. 전송창(상자)과 무게가 다르게 보여야 한다. */}
       <div
         className={clsx(
-          "shrink-0 border-t border-line py-1.5 pl-5 transition-colors duration-[120ms] focus-within:border-line-strong",
+          "shrink-0 border-t border-line py-1.5 pl-5 transition-colors duration-[120ms] focus-within:border-fg",
           single ? "pr-5" : "pr-2",
         )}
       >

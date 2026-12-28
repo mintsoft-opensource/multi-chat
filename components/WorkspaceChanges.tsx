@@ -14,9 +14,9 @@ import {
   TriangleAlert,
 } from "lucide-react";
 import { create } from "zustand";
-import type { AgentDef } from "@/lib/agents";
+import { allAgents, type AgentDef } from "@/lib/agents";
 import { formatNumber, relocalize, t as tr, tn, useT, type MessageKey } from "@/lib/i18n";
-import { useApp, type FileChange, type Turn, type TurnWorkspace } from "@/lib/store";
+import { appliedPaths, useApp, type FileChange, type Turn, type TurnWorkspace } from "@/lib/store";
 import { WORKSPACE_SKIP_LIMIT } from "@/lib/tools";
 import { formatBytes } from "./Attachments";
 import { applyProgress } from "./changePick";
@@ -90,7 +90,7 @@ const skippedPaths = (paths: readonly string[] | undefined): string[] =>
 /** "50 MB보다 큰 새 파일 N개는 원래 폴더에 적용되지 않습니다". 빠진 파일이 없으면 "". */
 export function skippedSummary(paths: readonly string[] | undefined): string {
   const n = skippedPaths(paths).length;
-  return n ? tn("changes.skipped", n, { limit: formatBytes(WORKSPACE_SKIP_LIMIT) }) : "";
+  return n ? tn("changes.skipped", n) : "";
 }
 
 /** 펼쳤을 때 적는 경로 수 — 넘치면 "외 N개"로 줄인다 (전부는 title 에 있다). */
@@ -135,7 +135,7 @@ export function SkippedNote({ paths: raw, className }: { paths: readonly string[
             ))}
           </ul>
           {paths.length > shown.length && <p>{t("common.more", { n: paths.length - shown.length })}</p>}
-          <p className="mt-1 break-keep">{tn("changes.skippedWhere", paths.length)}</p>
+          <p className="mt-1 break-keep">{tn("changes.skippedWhere", paths.length, { limit: formatBytes(WORKSPACE_SKIP_LIMIT) })}</p>
         </div>
       )}
     </div>
@@ -172,6 +172,21 @@ export function ApplyControl({
   /** 적용한 결과를 적은 글 ("원래 폴더에 적용함" · "N개 중 M개 적용함") — 포커스가 갈 단추가 없을 때 여기로 보낸다. */
   const note = useRef<HTMLParagraphElement>(null);
   const ws = turn.workspace;
+  /** 같은 질문의 다른 답에서 이미 적용한 파일과 겹치면 "이름, 이름" — 두 답이 섞이기 전에 확인 줄에서 알린다. */
+  const overlap = useApp((s) => {
+    if (!confirming || !ws || !turn.roundId) return "";
+    const mine = new Set(applyProgress(ws).rest.filter((p) => !paths || paths.includes(p)));
+    return Object.entries(s.conversations)
+      .filter(
+        ([id, c]) =>
+          id !== turn.agentId &&
+          c.turns.some(
+            (x) => x.roundId === turn.roundId && x.workspace && appliedPaths(x.workspace).some((p) => mine.has(p)),
+          ),
+      )
+      .map(([id]) => allAgents(s.settings.custom).find((a) => a.id === id)?.name ?? id)
+      .join(", ");
+  });
   if (!ws) return null;
   const { total, done, rest } = applyProgress(ws);
   // 이번에 적용할 파일 — 이미 적용한 파일은 다시 보내지 않는다.
@@ -219,6 +234,7 @@ export function ApplyControl({
       <div
         role="group"
         aria-label={t("changes.apply")}
+        data-own-escape
         onKeyDown={(e) => {
           if (e.key !== "Escape" || busy) return;
           e.stopPropagation();
@@ -228,6 +244,7 @@ export function ApplyControl({
       >
         <p className="min-w-0 flex-1 text-[13px] leading-5 break-keep text-fg">
           {tn("changes.applyConfirm", count, { name })}
+          {overlap && <span className="block text-warn">{t("changes.applyOverlap", { names: overlap })}</span>}
           <span title={ws.source} className="block truncate font-mono text-[12px] text-fg-3">
             {shortPath(ws.source, 56)}
           </span>

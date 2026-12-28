@@ -17,6 +17,7 @@ import { useShallow } from "zustand/react/shallow";
 import { PRESETS, type AgentDef } from "@/lib/agents";
 import { rich, tn, useT, type MessageKey } from "@/lib/i18n";
 import { MIN_ROW, gridColumns } from "@/lib/layout";
+import { samePath } from "@/lib/projects";
 import { finishedIds, laneGeometry, type Race } from "@/lib/race";
 import { convOf, isBusy, reviewCandidates, testTargets, useAgent, useAgents, useApp } from "@/lib/store";
 import { fmtSec } from "@/lib/useNow";
@@ -85,6 +86,8 @@ export function Welcome({ agents, composer }: { agents: AgentDef[]; composer: Re
   const project = useApp((s) => s.projects.find((p) => p.id === s.activeProject));
   const setDraft = useApp((s) => s.setDraft);
   const extra = (project?.dirs.length ?? 1) - 1;
+  // 첫 실행에서 폴더를 고르지 않으면 홈 폴더가 프로젝트가 된다 — 여러 CLI 가 홈 전체를 훑기 전에 폴더를 고르게 한다.
+  const atHome = useApp((s) => !!project && !!s.home && samePath(project.dirs[0], s.home));
   const start = (text: string) => {
     setDraft(text);
     requestAnimationFrame(() => document.getElementById(BROADCAST_INPUT_ID)?.focus());
@@ -116,10 +119,18 @@ export function Welcome({ agents, composer }: { agents: AgentDef[]; composer: Re
           {agents.length > 0 && project?.isolate && t("stage.isolated")}
         </p>
 
+        {atHome && (
+          <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-2 rounded-lg bg-raised px-4 py-3">
+            <p className="min-w-0 flex-1 basis-[28ch] text-[13px] leading-5 break-keep text-fg-2">{t("stage.atHome")}</p>
+            <Button onClick={openProjectMenu}>{t("stage.openProject")}</Button>
+          </div>
+        )}
+
         <div className="mt-7">{composer}</div>
 
         <ul className="mt-4 -mx-2">
-          {STARTERS.map((k) => (
+          {/* 예시 질문은 프로젝트 폴더를 두고 하는 말이다. */}
+          {(atHome ? [] : STARTERS).map((k) => (
             <li key={k}>
               <button
                 type="button"
@@ -638,14 +649,16 @@ function RoundHeader({ race, now, visible }: { race: Race; now: number; visible:
             onClick={() => setOpen((v) => !v)}
             aria-expanded={open}
             title={open ? t("common.collapse") : t("stage.showQuestion")}
-            className={clsx(
-              "block min-w-0 rounded text-left text-[17px] leading-[26px] font-semibold tracking-[-0.02em] whitespace-pre-wrap text-fg",
-              !open && "line-clamp-2",
-            )}
+            className="block min-w-0 rounded text-left text-[17px] leading-[26px] font-semibold tracking-[-0.02em] whitespace-pre-wrap text-fg"
           >
-            <RoundTag seq={round.seq} className="mr-2 align-[2px]" />
-            {review && <ReviewIcon aria-hidden className="mr-1.5 inline size-[18px] align-[-3px] text-fg-2" />}
-            {roundTitle(round)}
+            {/* 긴 질문(붙여 넣은 로그 등)이 답변 칸을 화면 밖으로 밀지 않게 — 접으면 두 줄, 펼쳐도 창의 30% 까지. */}
+            <span
+              className={clsx("[overflow-wrap:anywhere]", open ? "block max-h-[30vh] overflow-y-auto" : "line-clamp-2")}
+            >
+              <RoundTag seq={round.seq} className="mr-2 align-[2px]" />
+              {review && <ReviewIcon aria-hidden className="mr-1.5 inline size-[18px] align-[-3px] text-fg-2" />}
+              {roundTitle(round)}
+            </span>
           </button>
           {/* 질문 저장 — 다음에 입력창의 자주 쓰는 질문에서 다시 꺼낸다 (앱이 만든 검토 질문은 저장할 것이 아니다). */}
           {!review && <SavePromptButton text={round.prompt} className="-mt-px" />}
@@ -690,7 +703,8 @@ function RoundHeader({ race, now, visible }: { race: Race; now: number; visible:
       </div>
       {total > 1 && <FinishBars race={race} now={now} />}
       <div className="shrink-0 text-right text-xs leading-[18px] tabular-nums">
-        <p className="text-fg-2">
+        {/* status: 답이 다 온 것을 화면 낭독기에도 알린다 — 글이 바뀔 때만 읽는다 (걸린 시간은 여기 없다). */}
+        <p role="status" className="text-fg-2">
           {progress}
           {total > 1 && failed > 0 && <span className="text-danger-fg">{t("stage.errors", { n: failed })}</span>}
           {total > 1 && stopped > 0 && t("stage.stopped", { n: stopped })}

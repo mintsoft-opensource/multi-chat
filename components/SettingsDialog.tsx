@@ -25,6 +25,7 @@ import {
   PRESETS,
   customToDef,
   envCatalog,
+  honorsPermission,
   installCommand,
   splitArgs,
   validEnvName,
@@ -35,7 +36,7 @@ import {
 import { detectAgents, openExternal, pickFile } from "@/lib/bridge";
 import { intlLocale, rich, t as tr, useT, type LanguagePref, type MessageKey } from "@/lib/i18n";
 import { splitDirsForFlag } from "@/lib/projects";
-import { isEnabled, useAgents, useApp, type SettingsTab } from "@/lib/store";
+import { isEnabled, useAgents, useApp, useEnabledAgents, type SettingsTab } from "@/lib/store";
 import type { Permission } from "@/lib/tools";
 import { useUpdate } from "@/lib/update";
 import { SecretField } from "./SecretField";
@@ -374,7 +375,12 @@ function AgentRow({
             </Button>
           )}
           {status?.installed === false && install?.status !== "running" && (
-            <Button size="sm" variant="ghost" onClick={() => openInstall(def.id)}>
+            <Button
+              size="sm"
+              variant="ghost"
+              aria-label={`${def.name} — ${cmd ? t("common.install") : t("settings.howTo")}`}
+              onClick={() => openInstall(def.id)}
+            >
               {cmd ? (
                 <>
                   <Download className="size-3.5" />
@@ -386,7 +392,7 @@ function AgentRow({
             </Button>
           )}
           <IconButton
-            label={expanded ? t("common.collapse") : t("settings.details")}
+            label={`${def.name} — ${expanded ? t("common.collapse") : t("settings.details")}`}
             onClick={onToggleExpand}
             aria-expanded={expanded}
           >
@@ -799,8 +805,14 @@ function AgentsPane() {
   );
 }
 
+const CREDENTIAL_STORE: Record<string, MessageKey> = {
+  macos: "settings.storeMac",
+  windows: "settings.storeWindows",
+};
+
 function KeysPane() {
   const t = useT();
+  const platform = useApp((s) => s.platform);
   const agents = useAgents();
   const settings = useApp((s) => s.settings);
   const statuses = useApp((s) => s.statuses);
@@ -820,7 +832,8 @@ function KeysPane() {
             {t("settings.allAgents")}
           </label>
         </div>
-        <p className="max-w-[70ch] text-[13px] leading-5 text-fg-3">{t("settings.keysIntro")}</p>
+        <p className="max-w-[70ch] text-[13px] leading-5 text-fg-3">{t("settings.keysIntro", { store: t(CREDENTIAL_STORE[platform] ?? "settings.storeLinux") })}
+        </p>
       </div>
       <div className="min-h-0 flex-1 divide-y divide-line overflow-y-auto px-6">
         {catalog.length ? (
@@ -843,6 +856,10 @@ function PermissionPane() {
   const [ack, setAck] = useState(false);
   // 커스텀 에이전트는 권한 단계를 인자로 바꾸지 않는다 (템플릿 그대로).
   const shown = PRESETS;
+  // 지금 쓰는(표시 중이고 설치된) 에이전트 가운데 권한 단계가 전달되지 않는 것.
+  const enabled = useEnabledAgents();
+  const statuses = useApp((s) => s.statuses);
+  const ignoring = enabled.filter((a) => statuses[a.id]?.installed && !honorsPermission(a));
 
   const option = (k: Permission, danger?: boolean) => {
     const item = PERMISSIONS[k];
@@ -927,6 +944,13 @@ function PermissionPane() {
           </div>
         )}
 
+        {ignoring.length > 0 && (
+          <p className="flex gap-2 pt-1 text-[13px] leading-5 break-keep text-fg-2">
+            <TriangleAlert aria-hidden className="mt-0.5 size-4 shrink-0 text-warn" />
+            {t("settings.permIgnored", { names: ignoring.map((a) => a.name).join(", ") })}
+          </p>
+        )}
+
         <details className="group pt-2">
           <summary className="cursor-pointer text-[13px] text-fg-2 hover:text-fg">{t("settings.flagsSummary")}</summary>
           <table className="mt-3 w-full text-left text-xs">
@@ -941,7 +965,11 @@ function PermissionPane() {
               {shown.map((a) => (
                 <tr key={a.id} className="border-b border-line">
                   <td className="py-1.5 pr-3 text-fg-2">{a.name}</td>
-                  {(["edit", "full"] as const).map((p) => (
+                  {!honorsPermission(a) ? (
+                    <td colSpan={2} className="py-1.5 pr-3 text-warn">
+                      {t("settings.permNotApplied")}
+                    </td>
+                  ) : (["edit", "full"] as const).map((p) => (
                     <td key={p} className="py-1.5 pr-3 font-mono text-[12px] text-fg-2">
                       {permissionFlags(a, p) || <span className="font-sans text-fg-4">{t("settings.none")}</span>}
                     </td>
@@ -957,8 +985,17 @@ function PermissionPane() {
 }
 
 /** 앱 버전과 업데이트 확인. 확인 결과는 버튼 옆에 그대로 적는다 — 최신인지, 새 버전이 있는지, 확인하지 못했는지. */
+const SHORTCUTS: [string, MessageKey][] = [
+  ["Mod+L", "about.keyComposer"],
+  ["F6", "about.keyPane"],
+  ["Mod+K", "about.keySearch"],
+  ["Mod+E", "about.keyExport"],
+  ["Esc", "about.keyEsc"],
+];
+
 function AboutPane() {
   const t = useT();
+  const platform = useApp((s) => s.platform);
   const language = useApp((s) => s.settings.language) ?? "auto";
   const setLanguage = useApp((s) => s.setLanguage);
   // 완료 알림은 기본으로 켜져 있다 (설정에 값이 없으면 켬).
@@ -1054,6 +1091,18 @@ function AboutPane() {
           <Switch checked={notify} onChange={setNotify} label={t("about.notifyLabel")} />
           <span className="text-[13px] leading-5 break-keep text-fg">{t("about.notifyLabel")}</span>
         </label>
+
+        <h4 className="mt-8 text-[13px] font-semibold text-fg">{t("about.keys")}</h4>
+        <dl className="mt-3 grid w-fit grid-cols-[max-content_1fr] gap-x-6 gap-y-1.5 text-[13px] leading-5">
+          {SHORTCUTS.map(([keys, label]) => (
+            <div key={keys} className="contents">
+              <dt className="font-mono text-[12.5px] text-fg-2">
+                {keys.replace("Mod+", platform === "macos" ? "⌘" : "Ctrl+")}
+              </dt>
+              <dd className="text-fg-3">{t(label)}</dd>
+            </div>
+          ))}
+        </dl>
 
         <h4 className="mt-8 text-[13px] font-semibold text-fg">{t("about.update")}</h4>
         <p className="mt-1.5 text-[13px] leading-5 break-keep text-fg-3">{t("about.updateNote")}</p>

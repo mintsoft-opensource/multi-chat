@@ -315,6 +315,8 @@ export interface Toast {
   text: string;
   /** ok 성공 · danger 실패 · info 알아 둘 것 (실패가 아닌 정보). */
   tone: "ok" | "danger" | "info";
+  /** 알림 안의 단추 하나 ("되돌리기"). 누르면 알림도 닫힌다. */
+  action?: { label: string; run: () => void };
 }
 
 export type LayoutMode = "auto" | "columns";
@@ -365,6 +367,10 @@ interface AppState {
   toasts: Toast[];
   /** 환경 변수 이름 → 저장 상태 (값 자체는 갖고 있지 않다). */
   secrets: Record<string, SecretStatus>;
+  /** 사용자의 홈 폴더 — 프로젝트를 고르지 않고 홈에서 실행하려는지 알아볼 때 쓴다. 아직 모르면 null. */
+  home: string | null;
+  /** 앱에 값을 저장해 둔 환경 변수 이름 (값은 아니다) — 저장소를 못 읽을 때 "저장한 적 없음"과 구분한다. */
+  savedSecrets: string[];
   /** 동시 전송창 입력 (추천 질문 칩이 채운다). */
   draft: string;
   /** 칸별 이어서 묻기 입력 — 배치가 바뀌어 칸이 다시 그려져도 남게 스토어에 둔다. */
@@ -1073,9 +1079,11 @@ function synthesisText(
   const { limit, measure } = promptRoom(s, def, embed);
   const own = embed && parts.mine ? { name: def.name, text: parts.mine.text } : undefined;
   const answers = parts.sources.map(({ name, text }) => ({ name, text }));
+  // 서로 검토 라운드의 답을 합칠 때는 그 라운드가 담아 둔 원래 질문을 쓴다 (prompt 는 표시말).
+  const question = round.question ?? round.prompt;
   return fitPrompt(
     (room) =>
-      buildSynthesisPrompt({ question: round.prompt, answers, includeOwn: !!parts.mine, own, ...synthesisBudget(room) }),
+      buildSynthesisPrompt({ question, answers, includeOwn: !!parts.mine, own, ...synthesisBudget(room) }),
     limit,
     measure,
   );
@@ -1151,6 +1159,17 @@ export function preparePrompt(
   return { ok: true, ...sent, sessionId };
 }
 
+const PERMISSION_ORDER: Permission[] = ["safe", "edit", "full"];
+const lowerPermission = (a: Permission, b: Permission): Permission =>
+  PERMISSION_ORDER.indexOf(a) <= PERMISSION_ORDER.indexOf(b) ? a : b;
+
+/**
+ * 이 변수를 앱의 저장 값으로 넣어야 하는지. 저장했던 값인데 지금 저장소를 읽지 못하는 것도 포함한다 — 빼면 CLI 가 로그인
+ * 상태(구독)로 조용히 돈다. 넣어 두면 백엔드가 다시 읽어 보고, 그래도 안 되면 답변 칸에 경고한다.
+ */
+const usesSecret = (s: Pick<AppState, "secrets" | "savedSecrets">, name: string) =>
+  !!s.secrets[name]?.stored || (!!s.secrets[name]?.error && s.savedSecrets.includes(name));
+
 export function applyEvent(t: Turn, ev: ParsedEvent): Turn {
   switch (ev.kind) {
     case "text":
@@ -1168,6 +1187,8 @@ export function applyEvent(t: Turn, ev: ParsedEvent): Turn {
         firstOutputAt: t.firstOutputAt ?? Date.now(),
       };
     }
+    case "recovered":
+      return t.error ? { ...t, error: undefined, warnings: [...t.warnings, t.error] } : t;
     case "warning":
       return t.warnings.includes(ev.message) ? t : { ...t, warnings: [...t.warnings, ev.message] };
     case "error":
@@ -1254,6 +1275,24 @@ function updateTurn(
 export const useApp = create<AppState>()(
   persist(
     (set, get) => {
+      const panelStash = new Map<string, Record<string, string>>();
+      /** 칸마다 쓰던 글은 대화에 딸린다 — 다른 대화의 같은 칸으로 따라가 잘못 보내지 않게 바꿔 둔다. */
+      const swapPanelDrafts = (out: string | null, into: string | null, drafts: Record<string, string>) => {
+        if (out) panelStash.set(out, drafts);
+        return (into && panelStash.get(into)) || {};
+      };
+
+      /**
+       * 연 대화에 지금 고른 에이전트의 답이 하나도 없으면, 그 대화에서 물었던 에이전트를 고른다 — 그대로 두면 답이 있는
+       * 대화가 빈 새 대화처럼 보인다.
+       */
+      const selectionFor = (s: AppState, conversations: Record<string, Conversation>) => {
+        const shown = allAgents(s.settings.custom).filter(
+          (a) => isEnabled(s, a) && s.statuses[a.id]?.installed !== false && conversations[a.id]?.turns.length,
+        );
+        return !shown.length || shown.some((a) => s.selected.includes(a.id)) ? {} : { selected: shown.map((a) => a.id) };
+      };
+
       /**
        * 프로젝트·대화 전환의 공통 경로. 떠나는 대화는 메모리에 보관하고 파일에 저장한다.
        * 들어갈 대화가 메모리에 없으면 빈 상태로 먼저 열고 파일에서 읽어 채운다.
@@ -1281,6 +1320,8 @@ export const useApp = create<AppState>()(
           cwd: target.dirs[0],
           activeChat: chatId,
           chatLoading: !!chatId && !cached,
+          panelDrafts: swapPanelDrafts(out, chatId, s.panelDrafts),
+          ...(cached ? selectionFor(s, cached.conversations) : {}),
           ...(cached ?? emptySession()),
         });
         if (keepOut) void persistChat(out);
@@ -1297,7 +1338,7 @@ export const useApp = create<AppState>()(
           const root = s.projects.find((p) => p.id === meta?.projectId)?.dirs[0] ?? null;
           const known = new Set(allAgents(s.settings.custom).map((a) => a.id));
           const data = body ? parseChat(body, { known: (id) => known.has(id), root, samePath }) : emptySession();
-          set({ ...data, chatLoading: false });
+          set({ ...data, ...selectionFor(s, data.conversations), chatLoading: false });
         } catch (err) {
           if (get().activeChat !== chatId) return;
           set({ activeChat: null, chatLoading: false, ...emptySession() });
@@ -1488,6 +1529,8 @@ export const useApp = create<AppState>()(
         settingsFocus: null,
         toasts: [],
         secrets: {},
+        savedSecrets: [],
+        home: null,
         draft: "",
         panelDrafts: {},
         updating: false,
@@ -1503,7 +1546,14 @@ export const useApp = create<AppState>()(
           const catalog = envCatalog(allAgents(get().settings.custom));
           if (!catalog.length) return;
           const list = await secretStatus(catalog.map((c) => ({ name: c.spec.name, reveal: !c.spec.secret })));
-          set({ secrets: Object.fromEntries(list.map((x) => [x.name, x])) });
+          set((s) => ({
+            secrets: Object.fromEntries(list.map((x) => [x.name, x])),
+            // 읽지 못한 이름은 그대로 두고, 분명히 있는 것만 더하고 없는 것만 뺀다.
+            savedSecrets: [
+              ...s.savedSecrets.filter((n) => !list.some((x) => x.name === n && !x.error)),
+              ...list.filter((x) => x.stored).map((x) => x.name),
+            ],
+          }));
         },
 
         saveSecret: async (name, value) => {
@@ -1526,10 +1576,16 @@ export const useApp = create<AppState>()(
               exePath: settings.agents[a.id]?.path?.trim() || null,
               versionArgs: a.versionArgs ?? null,
             }));
+            // 버전 확인은 몇 초 걸린다 — 그 사이 보내는 질문의 길이 제한·설치 명령이 다른 OS 것이 되지 않게 먼저 정한다.
+            void getPlatform().then(
+              (platform) => set({ platform }),
+              () => {},
+            );
             const [list, home, platform] = await Promise.all([detectAgents(probes), defaultCwd(), getPlatform()]);
             set({
               statuses: Object.fromEntries(list.map((t) => [t.id, t])),
               platform,
+              home,
             });
             const st = get();
             if (!st.projects.length && home) {
@@ -2119,7 +2175,7 @@ export const useApp = create<AppState>()(
           };
 
           // 앱에 값이 저장된 변수만 넘긴다 (시스템 환경 변수는 원래대로 상속됨).
-          const envKeys = (def.env ?? []).map((e) => e.name).filter((n) => s.secrets[n]?.stored);
+          const envKeys = (def.env ?? []).map((e) => e.name).filter((n) => usesSecret(s, n));
           // 프로젝트 추가 폴더: 지원 CLI 는 플래그로, 아니면 새 세션 첫 질문 머리말로 알려 준다.
           const extraDirs = s.projects.find((p) => p.id === s.activeProject)?.dirs.slice(1) ?? [];
 
@@ -2244,7 +2300,8 @@ export const useApp = create<AppState>()(
                 images: imagePaths(attachments),
                 sessionId: sent.sessionId,
                 model: prefs.model?.trim() || null,
-                permission: s.settings.permission,
+                // 기다리는 동안(작업 폴더 준비·테스트) 권한을 낮췄으면 낮춘 대로, 올렸어도 보낼 때의 권한으로.
+                permission: lowerPermission(s.settings.permission, get().settings.permission),
                 extraArgs: splitArgs(prefs.extraArgs ?? ""),
                 env: envKeys,
               });
@@ -2684,10 +2741,19 @@ export const useApp = create<AppState>()(
           toast(set, tr(had ? "store.promptExists" : "store.promptSaved"), had ? "info" : "ok");
         },
 
-        deleteSavedPrompt: (id) =>
-          set((st) =>
-            st.savedPrompts.some((x) => x.id === id) ? { savedPrompts: st.savedPrompts.filter((x) => x.id !== id) } : {},
-          ),
+        deleteSavedPrompt: (id) => {
+          const gone = get().savedPrompts.find((x) => x.id === id);
+          if (!gone) return;
+          const undo = () =>
+            set((st) => (st.savedPrompts.some((x) => x.id === id) ? {} : { savedPrompts: [...st.savedPrompts, gone] }));
+          set((st) => ({
+            savedPrompts: st.savedPrompts.filter((x) => x.id !== id),
+            toasts: [
+              ...st.toasts,
+              { id: newId(), text: tr("prompts.deleted"), tone: "info", action: { label: tr("common.undo"), run: undo } },
+            ],
+          }));
+        },
 
         useSavedPrompt: (id) => {
           const found = get().savedPrompts.find((x) => x.id === id);
@@ -2981,6 +3047,7 @@ export const useApp = create<AppState>()(
         attachments: s.attachments,
         agentAlerts: s.agentAlerts,
         savedPrompts: s.savedPrompts,
+        savedSecrets: s.savedSecrets,
       }),
     },
   ),

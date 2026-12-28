@@ -29,6 +29,8 @@ export type ParsedEvent =
   | { kind: "activity"; label: string; detail?: string }
   | { kind: "warning"; message: string }
   | { kind: "error"; message: string }
+  /** 앞서 낸 오류를 CLI 가 스스로 이겨 내고 끝까지 답했다 (재접속 등) — 오류를 경고로 내린다. */
+  | { kind: "recovered" }
   | { kind: "final"; text?: string; outputTokens?: number; costUsd?: number }
   | { kind: "raw"; text: string };
 
@@ -39,6 +41,8 @@ interface State {
   /** 다음 텍스트 앞에 문단 구분을 넣어야 하는지 (도구 사용·새 메시지 뒤). */
   gap: boolean;
   seenItems: Set<string>;
+  /** 실패로 확정하지 않은 오류를 냈는지 (`recovered` 를 낼지 정한다). */
+  errored: boolean;
 }
 
 type Json = Record<string, unknown>;
@@ -103,6 +107,13 @@ export function describeToolCall(name: string, input: unknown): ParsedEvent {
 
 function claudeLike(o: Json, st: State): ParsedEvent[] {
   const ev: ParsedEvent[] = [];
+  // 서브에이전트(Task)의 메시지 — 그 글은 답변이 아니라 내부 보고라 본문에 넣지 않고, 무엇을 하는지만 활동으로 보인다.
+  if (typeof o.parent_tool_use_id === "string") {
+    const msg = o.type === "assistant" && isObj(o.message) ? o.message : undefined;
+    for (const b of Array.isArray(msg?.content) ? (msg.content as unknown[]) : [])
+      if (isObj(b) && b.type === "tool_use") ev.push(describeToolCall(str(b.name) ?? "tool", b.input));
+    return ev;
+  }
   switch (o.type) {
     case "system": {
       if (o.subtype === "init") {
@@ -186,14 +197,17 @@ function codex(o: Json, st: State): ParsedEvent[] {
       const id = str(item.id) ?? "";
       const done = o.type === "item.completed";
       const once = (e: ParsedEvent) => {
-        if (st.seenItems.has(id)) return;
-        st.seenItems.add(id);
+        if (id && st.seenItems.has(id)) return;
+        if (id) st.seenItems.add(id);
+        else if (!done) return; // id 가 없으면 시작·갱신과 짝지을 수 없다 — 끝난 것만 한 번 보인다
         ev.push(e);
         st.gap = st.hasText;
       };
       switch (item.type) {
         case "agent_message":
-          if (done) ev.push(...textEvent(st, str(item.text) ?? ""));
+          if (!done) break;
+          ev.push(...textEvent(st, str(item.text) ?? ""));
+          st.gap = st.hasText; // 메시지마다 따로 온다 — 이어진 두 메시지가 한 문장으로 붙지 않게
           break;
         case "command_execution":
           once({ kind: "activity", label: tr("activity.shell"), detail: clip(prettyCommand(str(item.command) ?? "")) });
@@ -231,6 +245,8 @@ function codex(o: Json, st: State): ParsedEvent[] {
     }
     case "turn.completed": {
       const usage = isObj(o.usage) ? o.usage : {};
+      // "Reconnecting… 1/5" 같은 오류를 낸 뒤에도 이어서 끝까지 답한다 — 끝났으면 실패가 아니다.
+      if (st.errored) ev.push({ kind: "recovered" });
       ev.push({ kind: "final", outputTokens: num(usage.output_tokens) });
       return ev;
     }
@@ -240,6 +256,7 @@ function codex(o: Json, st: State): ParsedEvent[] {
       return ev;
     }
     case "error":
+      st.errored = true;
       ev.push({ kind: "error", message: str(o.message) ?? tr("parser.error") });
       return ev;
     default:
@@ -275,6 +292,7 @@ function gemini(o: Json, st: State): ParsedEvent[] {
       return ev;
     case "error": {
       const message = str(o.message) ?? tr("parser.error");
+      if (o.severity !== "warning") st.errored = true;
       ev.push(o.severity === "warning" ? { kind: "warning", message } : { kind: "error", message });
       return ev;
     }
@@ -282,7 +300,7 @@ function gemini(o: Json, st: State): ParsedEvent[] {
       if (o.status === "error") {
         const err = isObj(o.error) ? str(o.error.message) : undefined;
         ev.push({ kind: "error", message: err ?? tr("parser.requestFailed") });
-      }
+      } else if (o.status === "success" && st.errored) ev.push({ kind: "recovered" });
       const stats = isObj(o.stats) ? o.stats : {};
       ev.push({ kind: "final", outputTokens: num(stats.output_tokens) });
       return ev;
@@ -294,7 +312,7 @@ function gemini(o: Json, st: State): ParsedEvent[] {
 
 export function createParser(kind: ParserKind): (line: string) => ParsedEvent[] {
   if (kind === "text") return (line: string) => [{ kind: "text", text: `${stripAnsi(line)}\n` }];
-  const st: State = { deltaChars: 0, hasText: false, gap: false, seenItems: new Set() };
+  const st: State = { deltaChars: 0, hasText: false, gap: false, seenItems: new Set(), errored: false };
   const handler = kind === "codex" ? codex : kind === "gemini" ? gemini : claudeLike;
   // 같은 오류를 두 번 알리는 CLI 가 있다 (Codex: error 다음 turn.failed 에 같은 글). 마지막으로 낸 오류 글 전체와
   // 같으면 — 그 사이에 본문 등 다른 이벤트가 있었어도 — 다시 내지 않는다. 앞 오류의 마지막 줄과 같을 뿐인 다른 오류는

@@ -436,7 +436,7 @@ describe("worktree 를 준비하며 알게 된 것은 턴에 알린다", () => {
     st().broadcast("질문");
     await settle();
     expect(lastTurn().warnings).toEqual([
-      "원래 폴더의 50 MB보다 큰 새 파일 5개는 에이전트 작업 폴더에 복사되지 않았습니다: big/a.bin, big/b.bin, big/c.bin, 외 2개",
+      "원래 폴더의 5개 항목은 에이전트 작업 폴더에 없습니다 (50 MB보다 큰 새 파일, 읽을 수 없는 파일, 서브모듈 등 따로 된 git 저장소): big/a.bin, big/b.bin, big/c.bin, 외 2개",
     ]);
   });
 
@@ -539,7 +539,7 @@ describe("프로세스를 띄우기 전에 누른 중지는 기다리지 않고 
 
   describe("중지로 버린 준비가 옮기지 못한 파일은 그 사본을 이어 쓰는 다음 턴에 알린다", () => {
     const big = ["big/a.bin", "big/b.bin"];
-    const note = "원래 폴더의 50 MB보다 큰 새 파일 2개는 에이전트 작업 폴더에 복사되지 않았습니다: big/a.bin, big/b.bin";
+    const note = "원래 폴더의 2개 항목은 에이전트 작업 폴더에 없습니다 (50 MB보다 큰 새 파일, 읽을 수 없는 파일, 서브모듈 등 따로 된 git 저장소): big/a.bin, big/b.bin";
     /** 사본을 새로 만들며 big 을 옮기지 못한 준비를 중지로 버린다. 그 준비를 끝내는 함수를 돌려준다. */
     const abandon = async () => {
       let late!: () => void;
@@ -581,7 +581,7 @@ describe("프로세스를 띄우기 전에 누른 중지는 기다리지 않고 
       st().broadcast("다음 질문");
       await settle();
       expect(lastTurn().warnings).toEqual([
-        "원래 폴더의 50 MB보다 큰 새 파일 1개는 에이전트 작업 폴더에 복사되지 않았습니다: c.bin",
+        "원래 폴더의 1개 항목은 에이전트 작업 폴더에 없습니다 (50 MB보다 큰 새 파일, 읽을 수 없는 파일, 서브모듈 등 따로 된 git 저장소): c.bin",
       ]);
     });
 
@@ -856,7 +856,7 @@ describe("바뀐 내용 보기·적용·맞추기·지우기", () => {
     // 맞추기는 성공했다 — 옮기지 못한 파일은 실패가 아닌 알아 둘 것(info)으로
     expect(st().toasts.map((x) => [x.text, x.tone])).toEqual([
       ["에이전트 작업 폴더 1개를 지금 원래 폴더 상태로 맞췄습니다", "ok"],
-      ["원래 폴더의 50 MB보다 큰 새 파일 1개는 에이전트 작업 폴더에 복사되지 않았습니다: data/big.bin", "info"],
+      ["원래 폴더의 1개 항목은 에이전트 작업 폴더에 없습니다 (50 MB보다 큰 새 파일, 읽을 수 없는 파일, 서브모듈 등 따로 된 git 저장소): data/big.bin", "info"],
     ]);
   });
 

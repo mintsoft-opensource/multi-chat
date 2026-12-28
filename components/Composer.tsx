@@ -231,8 +231,8 @@ export function Composer({ visible, variant = "dock" }: { visible: AgentDef[]; v
         // relative: 자주 쓰는 질문 목록이 이 상자에 붙어 뜬다.
         "relative rounded-xl bg-raised transition-shadow duration-[120ms]",
         hero
-          ? "shadow-[inset_0_0_0_1px_var(--color-line-2),0_16px_40px_rgb(0_0_0/0.35)] focus-within:shadow-[inset_0_0_0_1px_var(--color-line-strong),0_16px_40px_rgb(0_0_0/0.35)]"
-          : "shadow-[inset_0_0_0_1px_var(--color-line-2)] focus-within:shadow-[inset_0_0_0_1px_var(--color-line-strong)]",
+          ? "shadow-[inset_0_0_0_1px_var(--color-line-2),0_16px_40px_rgb(0_0_0/0.35)] focus-within:shadow-[inset_0_0_0_1px_var(--color-fg-2),0_16px_40px_rgb(0_0_0/0.35)]"
+          : "shadow-[inset_0_0_0_1px_var(--color-line-2)] focus-within:shadow-[inset_0_0_0_1px_var(--color-fg-2)]",
       )}
     >
       <div className={clsx("px-4", hero ? "pt-4" : "pt-3")}>

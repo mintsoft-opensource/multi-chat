@@ -29,6 +29,8 @@ export interface SecretStatus {
   preview: string | null;
   /** 앱 밖(시스템·사용자 환경 변수)에 값이 있는지. */
   system: boolean;
+  /** 저장소를 읽지 못한 이유 (잠긴 키체인 등) — "저장된 값 없음"이 아니다. */
+  error?: string | null;
 }
 
 /** 작업 폴더 분리(git worktree): workspace_prepare 결과. */

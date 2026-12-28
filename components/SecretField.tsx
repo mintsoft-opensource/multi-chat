@@ -119,6 +119,14 @@ export function SecretField({ spec, agents, compact }: { spec: EnvSpec; agents?:
                       : t("secret.enterValue")
                 }
                 onChange={(e) => setValue(e.target.value)}
+                // 쓰던 값이 있으면 Esc 는 그 값만 지운다 — 설정 창이 닫히며 붙여 넣은 키가 말없이 사라지지 않게.
+                data-own-escape={value || editing ? "" : undefined}
+                onKeyDown={(e) => {
+                  if (e.key !== "Escape" || e.nativeEvent.isComposing || !(value || editing)) return;
+                  e.stopPropagation();
+                  setValue("");
+                  setEditing(false);
+                }}
                 className={clsx(fieldClass, "font-mono text-[12.5px] placeholder:font-sans", spec.secret && "pr-9")}
               />
               {spec.secret && (
@@ -146,6 +154,9 @@ export function SecretField({ spec, agents, compact }: { spec: EnvSpec; agents?:
             )}
           </form>
         )
+      )}
+      {!error && status?.error && (
+        <p className="text-xs leading-5 text-danger-fg">{t("secret.unreadable", { error: status.error })}</p>
       )}
       {error && <p className="text-xs text-danger-fg">{error}</p>}
     </div>

@@ -10,7 +10,7 @@ import { convOf, isBusy, useAgents, useApp, useEnabledAgents, visibleAgents } fr
 import { dueForCheck, useUpdate } from "@/lib/update";
 import { useNow } from "@/lib/useNow";
 import { ChangesDialog } from "./ChangesDialog";
-import { Composer } from "./Composer";
+import { BROADCAST_INPUT_ID, Composer } from "./Composer";
 import { DiffDialog } from "./DiffDialog";
 import { DropOverlay } from "./DropOverlay";
 import { InstallDialog } from "./InstallDialog";
@@ -19,19 +19,32 @@ import { SettingsDialog } from "./SettingsDialog";
 import { ChatLoading, Setup, Stage, Welcome, useStageMode } from "./Stage";
 import { Banner, TopBar } from "./TopBar";
 import { UpdateDialog } from "./UpdateDialog";
-import { floatClass } from "./ui";
+import { dialogOpen, floatClass } from "./ui";
 
 function Toasts() {
   const t = useT();
   const toasts = useApp((s) => s.toasts);
   const dismiss = useApp((s) => s.dismissToast);
+  // 읽는 중(포인터·포커스가 위에 있을 때)에는 닫지 않는다.
+  const [held, setHeld] = useState(false);
+  const first = toasts[0];
   useEffect(() => {
-    if (!toasts.length) return;
-    const h = window.setTimeout(() => dismiss(toasts[0].id), 6000);
+    if (!first || held) return;
+    // 실패는 까닭(git 오류 등)을 읽어야 한다 — 다시 볼 곳이 없으니 더 오래 둔다.
+    const h = window.setTimeout(() => dismiss(first.id), first.tone === "danger" ? 15_000 : 6000);
     return () => window.clearTimeout(h);
-  }, [toasts, dismiss]);
+  }, [first, held, dismiss]);
+  // 알림이 닫히며 사라지면 leave·blur 가 오지 않는다 — 다음 알림이 멈춘 채 남지 않게 푼다.
+  useEffect(() => setHeld(false), [toasts.length]);
   return (
-    <div className="pointer-events-none fixed top-14 right-4 z-40 flex flex-col gap-2" aria-live="polite">
+    <div
+      className="pointer-events-none fixed top-14 right-4 z-40 flex flex-col gap-2"
+      aria-live="polite"
+      onMouseEnter={() => setHeld(true)}
+      onMouseLeave={() => setHeld(false)}
+      onFocus={() => setHeld(true)}
+      onBlur={() => setHeld(false)}
+    >
       {toasts.map((toast) => (
         <div
           key={toast.id}
@@ -49,6 +62,18 @@ function Toasts() {
             <CircleX className="mt-0.5 size-4 shrink-0 text-danger" />
           )}
           <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{toast.text}</span>
+          {toast.action && (
+            <button
+              type="button"
+              onClick={() => {
+                toast.action?.run();
+                dismiss(toast.id);
+              }}
+              className="-my-0.5 h-6 shrink-0 rounded px-1.5 font-medium text-fg underline decoration-line-strong underline-offset-4 hover:bg-raised"
+            >
+              {toast.action.label}
+            </button>
+          )}
           <button
             type="button"
             aria-label={t("common.close")}
@@ -63,6 +88,36 @@ function Toasts() {
   );
 }
 
+/**
+ * 앱 전체 단축키: ⌘L·Ctrl+L 전송창, F6 다음 칸의 입력줄(Shift 면 앞 칸), Esc 크게 보기 끝내기.
+ * 답변이 쌓이면 Tab 으로 전송창까지 가는 길이 아주 길다. 대화상자가 열려 있으면 아무것도 하지 않는다.
+ */
+function useShortcuts() {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || dialogOpen()) return;
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "l") {
+        const box = document.getElementById(BROADCAST_INPUT_ID);
+        if (!box) return;
+        e.preventDefault();
+        box.focus();
+      } else if (e.key === "F6") {
+        const boxes = [...document.querySelectorAll<HTMLElement>("[data-panel] textarea")];
+        if (!boxes.length) return;
+        e.preventDefault();
+        const at = boxes.findIndex((b) => b.closest("[data-panel]")?.contains(document.activeElement));
+        const next = at < 0 ? (e.shiftKey ? boxes.length - 1 : 0) : (at + (e.shiftKey ? -1 : 1) + boxes.length) % boxes.length;
+        boxes[next].focus();
+        boxes[next].closest("[data-panel]")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+      } else if (e.key === "Escape" && useApp.getState().focused) {
+        useApp.getState().setFocused(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+}
+
 export default function App() {
   const t = useT();
   const detect = useApp((s) => s.detect);
@@ -75,6 +130,7 @@ export default function App() {
   const conversations = useApp((s) => s.conversations);
   const chatLoading = useApp((s) => s.chatLoading);
   const enabled = useEnabledAgents();
+  useShortcuts();
   const [demo] = useState(() => !isTauri());
 
   useEffect(() => {

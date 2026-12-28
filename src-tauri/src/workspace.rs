@@ -605,8 +605,8 @@ fn commit_tree(
 }
 
 /// `git add -A` — 읽을 수 없는 파일(다른 프로그램이 잠근 파일 등)만 빼고 담는다. 그때 종료 코드는 1.
-/// `pathspec` 이 있으면 그 파일(NUL 로 나눈 목록)에 적힌 경로만.
-fn add_all(cmd: &mut Command, pathspec: Option<&Path>) -> Result<(), String> {
+/// `pathspec` 이 있으면 그 파일(NUL 로 나눈 목록)에 적힌 경로만. 모두 담았으면 true, 못 담은 것이 있으면 false.
+fn add_all(cmd: &mut Command, pathspec: Option<&Path>) -> Result<bool, String> {
     cmd.args(["add", "-A", "--ignore-errors"]);
     if let Some(spec) = pathspec {
         let mut arg = OsString::from("--pathspec-from-file=");
@@ -614,10 +614,10 @@ fn add_all(cmd: &mut Command, pathspec: Option<&Path>) -> Result<(), String> {
         cmd.arg(arg).arg("--pathspec-file-nul");
     }
     let out = output(cmd)?;
-    if matches!(out.status.code(), Some(0 | 1)) {
-        Ok(())
-    } else {
-        Err(failure(&out.stderr))
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(failure(&out.stderr)),
     }
 }
 
@@ -666,6 +666,8 @@ fn all_but<'a>(paths: impl IntoIterator<Item = &'a String>) -> Vec<String> {
 /// 사용자 `.git/objects` 에 쌓으므로, 큰 파일(`UNTRACKED_FILE_LIMIT` 초과)은 빼고 담고 나머지가 너무 많거나
 /// 크면 아예 담지 않는다. 뺀 파일의 경로를 돌려준다. `links`(사본에 만든 연결)는 보지도 담지도 않는다 —
 /// Unix 의 symlink 는 `node_modules/` 같은 폴더 무시 규칙에 걸리지 않아 그대로 두면 새 파일로 잡힌다.
+/// 안에 따로 만든 git 저장소(`git clone`·`git init` 한 폴더)도 뺀다 — git 은 그런 폴더를 내용 없이 커밋 id 하나로만
+/// 담아, 적용하면 빈 폴더가 생긴다. 뺀 목록에는 `폴더/` 로, 읽지 못해 못 담은 파일은 그 경로로 넣는다.
 fn add_within_budget(
     git: &Git,
     dir: &Path,
@@ -685,7 +687,12 @@ fn add_within_budget(
         list.arg("--").args(all_but(links));
     }
     let listed = stdout_of(&mut list).map_err(AddError::Git)?;
-    let skip = untracked_to_skip(listed.split('\0').filter(|p| !p.is_empty()).map(|p| {
+    // `ls-files -o` 는 폴더를 풀어 파일만 적는다 — `/` 로 끝나는 것은 안에 따로 만든 저장소뿐이다.
+    let (nested, files): (Vec<&str>, Vec<&str>) = listed
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .partition(|p| p.ends_with('/'));
+    let mut skip = untracked_to_skip(files.into_iter().map(|p| {
         let size = fs::symlink_metadata(dir.join(p))
             .ok()
             .filter(fs::Metadata::is_file)
@@ -693,23 +700,72 @@ fn add_within_budget(
         (p.to_string(), size)
     }))
     .map_err(|(count, mb)| AddError::TooMuch(count, mb))?;
+    skip.extend(nested.into_iter().map(str::to_string));
     if skip.is_empty() && links.is_empty() {
-        add_all(&mut cmd(), None).map_err(AddError::Git)?;
+        if !add_all(&mut cmd(), None).map_err(AddError::Git)? {
+            skip = left_behind(cmd(), links, skip);
+        }
         return Ok(skip);
     }
     // 뺄 파일이 많을 수 있어 명령줄 대신 파일로 넘긴다.
     let spec = std::env::temp_dir().join(format!("multi-chat-pathspec-{}", unique_suffix()));
     let mut body = Vec::new();
     for p in all_but(skip.iter().chain(links)) {
-        body.extend_from_slice(p.as_bytes());
+        // 폴더는 끝의 `/` 없이 — 붙이면 저장소인 폴더 자신과 맞지 않는다.
+        body.extend_from_slice(p.trim_end_matches('/').as_bytes());
         body.push(0);
     }
     let added = fs::write(&spec, body)
         .map_err(|e| e.to_string())
         .and_then(|()| add_all(&mut cmd(), Some(&spec)));
     let _ = fs::remove_file(&spec);
-    added.map_err(AddError::Git)?;
+    if !added.map_err(AddError::Git)? {
+        skip = left_behind(cmd(), links, skip);
+    }
     Ok(skip)
+}
+
+/// 담기(`add_all`)가 일부를 못 담았을 때, 이미 뺀 것(`skip`)에 담기지 않고 남은 파일(잠겼거나 읽을 수 없는 파일)을 더한다.
+fn left_behind(mut list: Command, links: &[String], mut skip: Vec<String>) -> Vec<String> {
+    list.args(["ls-files", "-o", "-m", "--exclude-standard", "-z"]);
+    if !links.is_empty() {
+        list.arg("--").args(all_but(links));
+    }
+    // 목록도 못 읽으면 알릴 수 있는 것만 알린다 — 담은 것까지 버리지 않는다.
+    let listed = stdout_of(&mut list).unwrap_or_default();
+    for p in listed.split('\0').filter(|p| !p.is_empty()) {
+        if !skip.iter().any(|s| s == p) {
+            skip.push(p.to_string());
+        }
+    }
+    skip
+}
+
+/// `commit` 에 커밋 id 로만 담긴 폴더(서브모듈), `폴더/` 꼴로. 사본에서는 빈 폴더가 되고 그 안의 변경은 기록되지 않는다.
+fn submodules(git: &Git, dir: &Path, commit: &str) -> Vec<String> {
+    let out = stdout_of(
+        git.cmd(Some(dir))
+            .args(["ls-tree", "-r", "-z", "--full-tree", commit]),
+    )
+    .unwrap_or_default();
+    out.split('\0')
+        .filter(|l| l.starts_with("160000 "))
+        .filter_map(|l| l.split_once('\t'))
+        .map(|(_, path)| format!("{path}/"))
+        .collect()
+}
+
+/// 에이전트가 git 을 돌리다 중지되면 사본의 `index.lock` 이 남아 그 뒤의 기록·맞추기가 모두 실패한다. 사본의 git 폴더는
+/// 앱만 쓰므로, 막 끝나는 git 이 있을까 잠깐 기다린 뒤에도 남아 있으면 지운다. 부르는 쪽이 사본을 잡고 있어야 한다.
+fn clear_index_lock(git_dir: &Path) {
+    let lock = git_dir.join("index.lock");
+    for _ in 0..20 {
+        if !lock.exists() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let _ = fs::remove_file(lock);
 }
 
 /// 원본 작업 트리의 지금 상태를 커밋으로 만든다. 사용자의 인덱스 대신 그 복사본(임시 인덱스)에 담는다.
@@ -840,7 +896,7 @@ fn write_list(git_dir: &Path, name: &str, paths: &[String]) {
 }
 
 /// 사본에 아직 기록하지 않은 변경이 있는지. 기록(capture)이 담을 것만 본다 — 무시 파일, 기록에서 빼는
-/// 큰 새 파일(`UNTRACKED_FILE_LIMIT` 초과), 사본에 만든 연결(`links`)은 세지 않는다. 알 수 없으면 false.
+/// 큰 새 파일(`UNTRACKED_FILE_LIMIT` 초과)과 안에 따로 만든 저장소, 사본에 만든 연결(`links`)은 세지 않는다. 알 수 없으면 false.
 fn has_unrecorded(git: &Git, root: &Path, links: &[String]) -> bool {
     let mut status = git.cmd(Some(root));
     status.args(["status", "--porcelain", "-z", "--untracked-files=all"]);
@@ -853,11 +909,36 @@ fn has_unrecorded(git: &Git, root: &Path, links: &[String]) -> bool {
     // "XY 경로" 가 NUL 로 나뉘어 온다 (이름 바뀐 파일은 뒤에 옛 경로가 하나 더 — 그 전에 끝난다).
     out.split('\0')
         .any(|record| match record.split_at_checked(3) {
-            Some(("?? ", path)) => fs::symlink_metadata(root.join(path))
-                .map_or(true, |m| !m.is_file() || m.len() <= UNTRACKED_FILE_LIMIT),
+            Some(("?? ", path)) => {
+                !path.ends_with('/')
+                    && fs::symlink_metadata(root.join(path))
+                        .map_or(true, |m| !m.is_file() || m.len() <= UNTRACKED_FILE_LIMIT)
+            }
             Some(_) => true,
             None => false,
         })
+}
+
+/// 이 대화·에이전트의 사본 자리. 그 자리에 다른 저장소의 멀쩡한 사본이 있으면(대화 도중 프로젝트 폴더를 다른 저장소로
+/// 바꾼 경우) 저장소마다 정해진 다른 자리를 준다 — 앞 턴들의 아직 적용하지 않은 변경이 그 사본에만 있다.
+fn copy_place(git: &Git, base: &Path, common: &Path, chat_id: &str, agent_id: &str) -> PathBuf {
+    let chat = base.join(key(chat_id, 12));
+    let name = key(agent_id, 40);
+    let root = chat.join(&name);
+    match worktree_common(git, &root) {
+        Some(other) if !same_dir(&other, common) => {
+            let real = fs::canonicalize(common).unwrap_or_else(|_| common.to_path_buf());
+            // FNV-1a — 앱을 새로 빌드해도 같은 저장소는 같은 자리여야 한다.
+            let hash = real
+                .to_string_lossy()
+                .bytes()
+                .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+                    (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+                });
+            chat.join(format!("{name}-{hash:016x}"))
+        }
+        _ => root,
+    }
 }
 
 fn prepare_in(
@@ -868,7 +949,7 @@ fn prepare_in(
     agent_id: &str,
 ) -> Result<WorkspaceInfo, String> {
     let src = source_info(git, source)?;
-    let root = base.join(key(chat_id, 12)).join(key(agent_id, 40));
+    let root = copy_place(git, base, &src.common, chat_id, agent_id);
     // 지난 턴의 기록(capture)이 끝나기 전에 HEAD 를 읽지 않게 이 사본을 잡아 둔다.
     let lock = root_lock(&root);
     let _guard = hold(&lock);
@@ -887,7 +968,7 @@ fn prepare_in(
             (head, has_unrecorded(git, &root, &links), Vec::new())
         }
         None => {
-            // 망가졌거나 다른 저장소의 사본은 지우고 새로 만든다. 못 지우면(Windows 에서 다른 프로그램이
+            // 망가진 사본은 지우고 새로 만든다 (다른 저장소의 멀쩡한 사본은 `copy_place` 가 비켜 간다). 못 지우면(Windows 에서 다른 프로그램이
             // 파일을 열고 있을 때 등) 알기 어려운 git 오류 대신 그 사실을 알린다.
             if root.exists() && !remove_worktree(Some(git), base, &root) {
                 return Err(trf!(
@@ -896,7 +977,8 @@ fn prepare_in(
                     root.display()
                 ));
             }
-            let (commit, skipped) = snapshot(git, &src.top)?;
+            let (commit, mut skipped) = snapshot(git, &src.top)?;
+            skipped.extend(submodules(git, &src.top, &commit));
             let create_err = |e: String| {
                 trf!(
                     "에이전트 작업 폴더를 만들지 못했습니다: {e}",
@@ -1055,6 +1137,17 @@ fn selected_pathspec(
         )
     };
     let picked = parse_changes(&diff("--name-status").map_err(read_err)?, "");
+    // UTF-8 이 아닌 이름(Linux)은 목록에 바뀐 글자로 적혀 실제 파일과 맞지 않는다 — 아무것도 하지 않고 적용했다고 하지 않게.
+    if let Some(missing) = spec.iter().find(|p| {
+        !picked
+            .iter()
+            .any(|f| &f.path == *p || f.old_path.as_ref() == Some(*p))
+    }) {
+        return Err(trf!(
+            "이름을 읽을 수 없는 파일이라 골라서 적용할 수 없습니다. 원래 폴더는 그대로입니다: {missing}",
+            "Not applied: this file's name can't be read, so it can't be applied on its own. The original folder is unchanged: {missing}"
+        ));
+    }
     if let Some(extra) = picked
         .iter()
         .flat_map(|f| std::iter::once(&f.path).chain(&f.old_path))
@@ -1143,6 +1236,7 @@ fn capture_in(git: &Git, root: &Path, base: &str) -> Result<WorkspaceChange, Str
             "Couldn't record the changes: {e}"
         )
     };
+    clear_index_lock(&git_dir);
     let links = recorded_links(root, &git_dir);
     let recorded = record_in(git, root, base, &links, "multi-chat turn").map_err(|e| match e {
         AddError::Git(e) => wrap(e),
@@ -1177,6 +1271,7 @@ fn settle_in(git: &Git, root: &Path) -> Result<Option<String>, String> {
     let lock = root_lock(root);
     let _guard = hold(&lock);
     let (git_dir, _) = worktree_dirs(git, root).ok_or_else(gone)?;
+    clear_index_lock(&git_dir);
     let links = recorded_links(root, &git_dir);
     // 턴이 아니어서 base 가 없다 — 연결 경로는 지금 HEAD 의 항목 그대로 둔다.
     let recorded = record_in(git, root, "HEAD", &links, "multi-chat test").map_err(|e| match e {
@@ -1291,10 +1386,28 @@ fn apply_in(
     if patch.stdout.is_empty() {
         return Ok(());
     }
+    // 에이전트가 직접 커밋한 안쪽 저장소는 커밋 id 하나로만 담겨 있다 — 적용하면 빈 폴더만 생기고 성공으로 보인다.
+    // 머리 줄은 늘 줄 맨 앞에 온다 (내용 줄은 `+`·`-`·공백으로 시작한다).
+    if patch
+        .stdout
+        .split(|b| *b == b'\n')
+        .any(|l| l == b"new file mode 160000")
+    {
+        return Err(tr(
+            "에이전트가 안에 따로 만든 git 저장소는 내용이 기록되지 않아 적용할 수 없습니다. 그 폴더를 빼고 고르거나 에이전트 작업 폴더에서 직접 옮기세요. 원래 폴더는 그대로입니다.",
+            "Not applied: a separate git repository the agent made inside its folder isn't recorded, so it can't be applied. Leave that folder out, or move it from the agent work folder yourself. The original folder is unchanged.",
+        )
+        .into());
+    }
+    // 원래 폴더에는 LFS 파일의 실제 내용이 있어야 한다 — 사본용 설정(포인터만 두기)을 끈다.
+    let apply = || {
+        let mut cmd = git.cmd(Some(&src.top));
+        cmd.env_remove("GIT_LFS_SKIP_SMUDGE").arg("apply");
+        cmd
+    };
     // 인덱스는 건드리지 않는다 (--index·--3way 없이 작업 트리에만).
     let check = piped(
-        git.cmd(Some(&src.top))
-            .args(["apply", "--check", "--whitespace=nowarn", "-"]),
+        apply().args(["--check", "--whitespace=nowarn", "-"]),
         &patch.stdout,
     )?;
     // 원래 폴더가 그 사이 바뀐 경우 말고도 여기서 걸린다:
@@ -1309,11 +1422,7 @@ fn apply_in(
             first_error(&check.stderr)
         ));
     }
-    let done = piped(
-        git.cmd(Some(&src.top))
-            .args(["apply", "--whitespace=nowarn", "-"]),
-        &patch.stdout,
-    )?;
+    let done = piped(apply().args(["--whitespace=nowarn", "-"]), &patch.stdout)?;
     if !done.status.success() {
         return Err(trf!(
             "원래 폴더에 적용하지 못했습니다: {}",
@@ -1347,6 +1456,7 @@ fn sync_in(git: &Git, base: &Path, source: &Path, chat_id: &str) -> Result<Works
         // 이 사본의 기록(capture)·준비와 겹치지 않게.
         let lock = root_lock(&wt);
         let _guard = hold(&lock);
+        clear_index_lock(&git_dir);
         // 맞추는 동안 연결은 끊어 둔다 — checkout·clean 이 연결 너머(원래 폴더의 node_modules)를 건드리지
         // 않게. 못 끊으면 맞추지 않는다. 맞춘 뒤 같은 규칙으로 다시 만든다.
         let links = recorded_links(&wt, &git_dir);
@@ -3380,26 +3490,160 @@ mod tests {
         use std::os::windows::fs::OpenOptionsExt;
         let g = git();
         let (tmp, repo, base) = fixture("locked-copy");
-        let other = tmp.join("other");
-        fs::create_dir_all(&other).unwrap();
-        sh(&other, &["init", "-q"]);
-        fs::write(other.join("o.txt"), "o").unwrap();
         let info = prepare_in(&g, &base, &repo, "chat-locked", "claude").unwrap();
+        // 망가진 사본은 지우고 새로 만들어야 한다
+        fs::remove_file(Path::new(&info.root).join(".git")).unwrap();
         // 아무 공유도 허용하지 않고 연다 — 지우기·이름 바꾸기가 모두 막힌다.
         let hold = fs::OpenOptions::new()
             .read(true)
             .share_mode(0)
             .open(Path::new(&info.root).join("a.txt"))
             .unwrap();
-        // 다른 저장소로 같은 대화·에이전트를 준비하면 옛 사본을 지워야 한다
-        let err = prepare_in(&g, &base, &other, "chat-locked", "claude").unwrap_err();
+        let err = prepare_in(&g, &base, &repo, "chat-locked", "claude").unwrap_err();
         assert!(!err.contains("already exists"), "{err}");
         assert!(err.contains(&info.root), "{err}");
         drop(hold);
-        let again = prepare_in(&g, &base, &other, "chat-locked", "claude").unwrap();
-        assert_eq!(read(Path::new(&again.root).join("o.txt")), "o");
+        let again = prepare_in(&g, &base, &repo, "chat-locked", "claude").unwrap();
+        assert_eq!(again.root, info.root);
+        assert_eq!(
+            read(Path::new(&again.root).join("untracked.txt")),
+            "untracked\n"
+        );
         let _ = remove_in(Some(&g), &base, &["chat-locked".into()]);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// 안에 따로 만든 저장소(커밋이 있든 없든)는 빈 폴더로 적용되지 않게 빼고 알린다. 나머지 변경은 그대로 적용된다.
+    #[test]
+    fn repositories_made_inside_the_copy_are_left_out_and_reported() {
+        let g = git();
+        let (tmp, repo, base) = fixture("nested-repo");
+        let info = prepare_in(&g, &base, &repo, "chat-nested", "claude").unwrap();
+        let root = PathBuf::from(&info.root);
+        for name in ["empty", "vendor"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+            sh(&root.join(name), &["init", "-q"]);
+            fs::write(root.join(name).join("f.txt"), "f\n").unwrap();
+        }
+        sh(&root.join("vendor"), &["add", "-A"]);
+        sh(&root.join("vendor"), &["commit", "-q", "-m", "v"]);
+        fs::write(root.join("new.txt"), "new\n").unwrap();
+        let turn = capture_in(&g, &root, &info.head).unwrap();
+        let files: Vec<_> = turn.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(files, ["new.txt"]);
+        assert_eq!(turn.skipped, ["empty/", "vendor/"]);
+        apply_in(&g, &repo, &root, &info.head, &turn.head, None).unwrap();
+        assert_eq!(read(repo.join("new.txt")), "new\n");
+        assert!(!repo.join("vendor").exists());
+        // 남아 있어도 다음 턴을 '기록하지 못한 변경'으로 알리지 않고, 다시 알리지도 않는다
+        let next = prepare_in(&g, &base, &repo, "chat-nested", "claude").unwrap();
+        assert!(!next.carried);
+        // 에이전트가 직접 커밋해 넣은 것은 적용을 거절하고, 빼고 고르면 적용된다
+        fs::write(root.join("two.txt"), "2\n").unwrap();
+        sh(&root, &["add", "two.txt", "vendor"]);
+        sh(&root, &["commit", "-q", "-m", "agent"]);
+        let turn = capture_in(&g, &root, &next.head).unwrap();
+        assert!(apply_in(&g, &repo, &root, &next.head, &turn.head, None).is_err());
+        assert!(!repo.join("two.txt").exists() && !repo.join("vendor").exists());
+        let two = ["two.txt".to_string()];
+        apply_in(&g, &repo, &root, &next.head, &turn.head, Some(&two)).unwrap();
+        assert_eq!(read(repo.join("two.txt")), "2\n");
+        // 원래 폴더의 서브모듈은 사본에서 비어 있다고 알린다
+        let vendor = repo.join("vendor");
+        fs::create_dir_all(&vendor).unwrap();
+        sh(&vendor, &["init", "-q"]);
+        fs::write(vendor.join("f.txt"), "f\n").unwrap();
+        sh(&vendor, &["add", "-A"]);
+        sh(&vendor, &["commit", "-q", "-m", "v"]);
+        sh(&repo, &["add", "vendor"]);
+        let other = prepare_in(&g, &base, &repo, "chat-nested", "codex").unwrap();
+        assert_eq!(other.skipped, ["vendor/"]);
+        cleanup(&g, &base, &["chat-nested"], &tmp);
+    }
+
+    /// 읽을 수 없는 파일은 빼고 담되, 뺐다고 알린다. 중지된 git 이 남긴 `index.lock` 은 기록을 막지 않는다.
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_files_are_reported_and_stale_locks_cleared() {
+        use std::os::unix::fs::PermissionsExt;
+        let g = git();
+        let (tmp, repo, base) = fixture("unreadable");
+        let info = prepare_in(&g, &base, &repo, "chat-unread", "claude").unwrap();
+        let root = PathBuf::from(&info.root);
+        let (git_dir, _) = worktree_dirs(&g, &root).unwrap();
+        fs::write(git_dir.join("index.lock"), "").unwrap();
+        let secret = root.join("secret.txt");
+        fs::write(&secret, "x").unwrap();
+        fs::write(root.join("ok.txt"), "ok\n").unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = fs::read(&secret).is_ok(); // root 로 돌면 권한이 막지 않는다
+        let turn = capture_in(&g, &root, &info.head).unwrap();
+        assert!(turn.files.iter().any(|f| f.path == "ok.txt"));
+        if !readable {
+            assert_eq!(turn.skipped, ["secret.txt"]);
+        }
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).unwrap();
+        cleanup(&g, &base, &["chat-unread"], &tmp);
+    }
+
+    /// 대화 도중 프로젝트 폴더를 다른 저장소로 바꿔도 앞 사본(아직 적용하지 않은 변경)을 지우지 않는다. 돌아오면 이어 쓴다.
+    #[test]
+    fn switching_repositories_keeps_the_previous_copy() {
+        let g = git();
+        let (tmp, repo, base) = fixture("switch-repo");
+        let other = tmp.join("other");
+        fs::create_dir_all(&other).unwrap();
+        sh(&other, &["init", "-q"]);
+        fs::write(other.join("o.txt"), "o").unwrap();
+        let first = prepare_in(&g, &base, &repo, "chat-switch", "claude").unwrap();
+        let root = PathBuf::from(&first.root);
+        fs::write(root.join("work.txt"), "work\n").unwrap();
+        let turn = capture_in(&g, &root, &first.head).unwrap();
+        let second = prepare_in(&g, &base, &other, "chat-switch", "claude").unwrap();
+        assert_ne!(second.root, first.root);
+        assert_eq!(read(Path::new(&second.root).join("o.txt")), "o");
+        assert_eq!(
+            prepare_in(&g, &base, &other, "chat-switch", "claude")
+                .unwrap()
+                .root,
+            second.root
+        );
+        let back = prepare_in(&g, &base, &repo, "chat-switch", "claude").unwrap();
+        assert_eq!((&back.root, &back.head), (&first.root, &turn.head));
+        apply_in(&g, &repo, &root, &first.head, &turn.head, None).unwrap();
+        assert_eq!(read(repo.join("work.txt")), "work\n");
+        cleanup(&g, &base, &["chat-switch"], &tmp);
+        assert!(!Path::new(&second.root).exists());
+    }
+
+    /// LFS 처럼 저장소에는 포인터만 담고 꺼낼 때 내용을 채우는 필터: 적용은 원래 폴더에 실제 내용을 쓴다.
+    #[cfg(unix)]
+    #[test]
+    fn apply_writes_real_lfs_content_to_the_original_folder() {
+        let g = git();
+        let (tmp, repo, base) = fixture("lfs");
+        sh(
+            &repo,
+            &["config", "filter.fake.clean", "sed s/^real:/ptr:/"],
+        );
+        sh(
+            &repo,
+            &[
+                "config",
+                "filter.fake.smudge",
+                r#"if [ "$GIT_LFS_SKIP_SMUDGE" = 1 ]; then cat; else sed s/^ptr:/real:/; fi"#,
+            ],
+        );
+        fs::write(repo.join(".gitattributes"), "*.bin filter=fake\n").unwrap();
+        fs::write(repo.join("x.bin"), "real:1\n").unwrap();
+        let info = prepare_in(&g, &base, &repo, "chat-lfs", "claude").unwrap();
+        let root = PathBuf::from(&info.root);
+        assert_eq!(read(root.join("x.bin")), "ptr:1\n");
+        fs::rename(root.join("x.bin"), root.join("y.bin")).unwrap();
+        let turn = capture_in(&g, &root, &info.head).unwrap();
+        apply_in(&g, &repo, &root, &info.head, &turn.head, None).unwrap();
+        assert_eq!(read(repo.join("y.bin")), "real:1\n");
+        cleanup(&g, &base, &["chat-lfs"], &tmp);
     }
 
     /// 원래 폴더가 저장소의 하위 폴더면 연결·테스트 자리도 사본의 같은 하위 폴더다. 연결할 폴더는 원래 폴더 기준이고,

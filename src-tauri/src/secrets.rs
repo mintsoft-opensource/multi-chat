@@ -41,10 +41,6 @@ pub fn read(name: &str) -> Result<Option<String>, String> {
     }
 }
 
-pub fn get(name: &str) -> Option<String> {
-    read(name).ok().flatten()
-}
-
 /// 원문을 보여 줘도 되는 변수 (엔드포인트·모델 이름). 무엇을 보여 줄지는 웹뷰가 아니라 여기서 정한다.
 const REVEALABLE: &[&str] = &["OPENAI_BASE_URL", "OPENAI_MODEL"];
 
@@ -74,6 +70,8 @@ pub struct SecretStatus {
     pub preview: Option<String>,
     /// 앱 밖(시스템/사용자 환경 변수)에 이미 값이 있는지.
     pub system: bool,
+    /// 저장소를 읽지 못한 이유 (잠긴 키체인·거부한 확인 창 등) — "저장된 값 없음"과 구분한다.
+    pub error: Option<String>,
 }
 
 #[tauri::command(async)]
@@ -81,8 +79,12 @@ pub fn secret_status(queries: Vec<SecretQuery>) -> Vec<SecretStatus> {
     queries
         .into_iter()
         .map(|q| {
-            let value = get(&q.name);
+            let (value, error) = match read(&q.name) {
+                Ok(v) => (v, None),
+                Err(e) => (None, Some(e)),
+            };
             SecretStatus {
+                error,
                 stored: value.is_some(),
                 preview: value.map(|v| {
                     if q.reveal && REVEALABLE.contains(&q.name.as_str()) {
@@ -142,6 +144,16 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_secrets_are_reported_not_treated_as_missing() {
+        let st = secret_status(vec![SecretQuery {
+            name: "NOT A NAME".into(),
+            reveal: false,
+        }]);
+        assert!(!st[0].stored);
+        assert!(st[0].error.is_some());
+    }
+
+    #[test]
     fn previews_hide_all_but_the_tail() {
         assert_eq!(mask("sk-ant-0123456789abcd"), "••••abcd");
         assert_eq!(mask("short"), "••••");
@@ -157,7 +169,10 @@ mod tests {
         }
         let name = "MULTI_CHAT_SELFTEST_KEY".to_string();
         set_secret(name.clone(), "  test-value-1234567890  ".into()).expect("set");
-        assert_eq!(get(&name).as_deref(), Some("test-value-1234567890"));
+        assert_eq!(
+            read(&name).unwrap().as_deref(),
+            Some("test-value-1234567890")
+        );
         let st = secret_status(vec![SecretQuery {
             name: name.clone(),
             reveal: false,
@@ -165,7 +180,7 @@ mod tests {
         assert!(st[0].stored);
         assert_eq!(st[0].preview.as_deref(), Some("••••7890"));
         delete_secret(name.clone()).expect("delete");
-        assert_eq!(get(&name), None);
+        assert_eq!(read(&name), Ok(None));
         delete_secret(name).expect("delete twice is fine");
     }
 }

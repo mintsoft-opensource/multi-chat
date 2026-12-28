@@ -34,6 +34,7 @@ jobs:
             args: ''
             rust-targets: ''
     runs-on: ${{ matrix.platform }}
+    # 이 작업은 업데이트 서명 키를 다룬다 → GitHub 이 만들지 않은 액션은 커밋으로 고정한다 (태그는 바뀔 수 있다).
     steps:
       - uses: actions/checkout@v4
         with:
@@ -47,14 +48,15 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           targets: ${{ matrix.rust-targets }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: src-tauri
       - run: npm ci
-      - uses: tauri-apps/tauri-action@v0
+      - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # 자동 업데이트 파일(.sig)에 서명할 키 — 공개 키는 tauri.conf.json 의 plugins.updater.pubkey.
@@ -100,6 +102,11 @@ jobs:
           gh release download "$TAG" --pattern latest.json --output latest.json --clobber
           jq -e '.platforms | has("windows-x86_64") and has("darwin-aarch64") and has("darwin-x86_64") and has("linux-x86_64")' latest.json \
             || { echo "::error::latest.json is missing a platform:"; jq '.platforms | keys' latest.json; exit 1; }
+      # 버전을 올리지 않고 태그만 달면 최신 표시만 가져가고 아무도 업데이트를 받지 못한다.
+      - name: Check the app version matches the tag
+        run: |
+          version=$(jq -r .version latest.json)
+          [ "v${version#v}" = "$TAG" ] || { echo "::error::latest.json is $version but the tag is $TAG"; exit 1; }
       # 설치된 앱은 tauri.conf.json 의 공개 키로 업데이트 서명을 확인한다. 비밀 키가 그 짝이 아니면
       # 이번 릴리스는 멀쩡해 보여도 다음 업데이트부터 모두 실패한다 → 공개 전에 key id 를 맞춰 본다.
       - name: Check update signatures match the app's public key

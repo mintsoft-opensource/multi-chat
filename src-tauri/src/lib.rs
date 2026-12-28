@@ -22,6 +22,10 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init());
     builder
         .manage(runner::Runs::default())
+        .setup(|app| {
+            tools::load_shell_path(app.path().home_dir().ok());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             runner::detect_agents,
             runner::agent_auth_status,

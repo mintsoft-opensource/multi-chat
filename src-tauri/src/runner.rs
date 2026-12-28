@@ -124,6 +124,16 @@ impl Runs {
         list
     }
 
+    /// 끝나서 회수한 프로세스의 pid 를 지운다 (자리는 남긴다). Windows 는 pid 를 금방 다시 쓰므로, 출력이 마저
+    /// 오기를 기다리는 동안 눌린 중지가 그 번호를 받은 다른 프로세스를 끝내지 않게 한다. Unix 는 지우지 않는다 —
+    /// 남은 손자가 있는 동안 그룹 번호가 유지되고, 중지로 그 손자들을 끝낼 수 있다.
+    #[cfg(windows)]
+    fn forget_pid(&self, id: &str) {
+        if let Some(h) = self.inner.lock().unwrap().get_mut(id) {
+            h.pid = None;
+        }
+    }
+
     fn remove(&self, id: &str) {
         self.inner.lock().unwrap().remove(id);
     }
@@ -150,11 +160,8 @@ impl Runs {
             }
             stale.iter().filter_map(|h| h.pid).collect()
         };
-        let n = pids.len();
-        for pid in pids {
-            kill_tree_blocking(pid);
-        }
-        n
+        kill_trees_blocking(&pids, KILL_GRACE);
+        pids.len()
     }
 
     /// 남은 실행(에이전트·설치 모두)을 중지로 표시하고 프로세스 트리를 끝낸다. 끝낸 수를 돌려준다.
@@ -167,11 +174,8 @@ impl Runs {
             }
             map.values().filter_map(|h| h.pid).collect()
         };
-        let n = pids.len();
-        for pid in pids {
-            kill_tree_blocking(pid);
-        }
-        n
+        kill_trees_blocking(&pids, EXIT_KILL_GRACE);
+        pids.len()
     }
 }
 
@@ -309,7 +313,9 @@ async fn output_within(
         Ok(result) => result.map_err(failed),
         Err(_) => {
             if let Some(pid) = pid {
-                let _ = tokio::task::spawn_blocking(move || kill_tree_blocking(pid)).await;
+                let _ =
+                    tokio::task::spawn_blocking(move || kill_trees_blocking(&[pid], KILL_GRACE))
+                        .await;
             }
             Err(timed_out.to_string())
         }
@@ -454,12 +460,28 @@ pub fn platform() -> &'static str {
     }
 }
 
-async fn pump_lines<R: AsyncRead + Unpin>(stream: R, mut emit: impl FnMut(String)) {
+/// 출력 한 줄의 상한. 줄바꿈 없이 쏟아지는 출력이 메모리를 끝없이 먹지 않게, 넘으면 여기서 끊어 보낸다.
+/// 에이전트의 JSON 한 줄(도구 결과·이미지)은 몇 MB 가 될 수 있어 넉넉히 둔다.
+const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
+
+async fn pump_lines<R: AsyncRead + Unpin>(stream: R, emit: impl FnMut(String)) {
+    pump_lines_up_to(stream, MAX_LINE_BYTES, emit).await
+}
+
+async fn pump_lines_up_to<R: AsyncRead + Unpin>(
+    stream: R,
+    max: usize,
+    mut emit: impl FnMut(String),
+) {
     let mut reader = BufReader::new(stream);
     let mut buf = Vec::with_capacity(8 * 1024);
     loop {
         buf.clear();
-        match reader.read_until(b'\n', &mut buf).await {
+        match (&mut reader)
+            .take(max as u64)
+            .read_until(b'\n', &mut buf)
+            .await
+        {
             Ok(0) | Err(_) => break,
             Ok(_) => {
                 let line = String::from_utf8_lossy(&buf);
@@ -498,8 +520,11 @@ fn spawn_and_stream(
     let pid = child.id();
     let cancelled = runs.attach(run_id.clone(), pid, owner);
     if cancelled.load(Ordering::SeqCst) {
-        // 띄우는 사이에 중지가 눌렸다 — 방금 띄운 프로세스를 바로 끝낸다.
-        let _ = child.start_kill();
+        // 띄우는 사이에 중지가 눌렸다 — 방금 띄운 프로세스를 트리째 끝낸다. 직속만 죽이면 셸이 이미 띄운
+        // 손자(`npm test` 등)가 남는다.
+        if let Some(pid) = pid {
+            tauri::async_runtime::spawn_blocking(move || kill_trees_blocking(&[pid], KILL_GRACE));
+        }
     }
     let _ = on_event.send(RunEvent::Started {
         pid,
@@ -519,26 +544,37 @@ fn spawn_and_stream(
                 let _ = s.shutdown().await;
             }
         });
+        // 끝을 알린 뒤에는 출력을 보내지 않는다. 읽기는 계속한다 — 파이프를 닫으면 에이전트가 일부러 띄워 둔
+        // 개발 서버 등이 다음 출력에서 죽는다.
+        let done = Arc::new(AtomicBool::new(false));
+        let out_done = done.clone();
         let out_ch = on_event.clone();
         let out_task = tauri::async_runtime::spawn(async move {
             if let Some(s) = stdout {
                 pump_lines(s, |line| {
-                    let _ = out_ch.send(RunEvent::Stdout { line });
+                    if !out_done.load(Ordering::SeqCst) {
+                        let _ = out_ch.send(RunEvent::Stdout { line });
+                    }
                 })
                 .await;
             }
         });
+        let err_done = done.clone();
         let err_ch = on_event.clone();
         let err_task = tauri::async_runtime::spawn(async move {
             if let Some(s) = stderr {
                 pump_lines(s, |line| {
-                    let _ = err_ch.send(RunEvent::Stderr { line });
+                    if !err_done.load(Ordering::SeqCst) {
+                        let _ = err_ch.send(RunEvent::Stderr { line });
+                    }
                 })
                 .await;
             }
         });
 
         let status = child.wait().await;
+        #[cfg(windows)]
+        app_handle.state::<Runs>().forget_pid(&run_id);
         // 손자 프로세스가 파이프를 물고 살아 있으면 EOF 가 안 온다 → 잠깐만 기다리고 끝낸다.
         let _ = tokio::time::timeout(Duration::from_secs(3), async {
             let _ = out_task.await;
@@ -546,6 +582,7 @@ fn spawn_and_stream(
         })
         .await;
         writer.abort();
+        done.store(true, Ordering::SeqCst);
 
         let code = status.ok().and_then(|s| s.code());
         app_handle.state::<Runs>().remove(&run_id);
@@ -597,7 +634,12 @@ pub async fn run_process(
     cmd.args(&args).current_dir(&cwd);
     // 키를 못 넣으면 CLI 가 로그인 상태(구독)로 조용히 실행되므로, 답변 칸에 경고로 알린다.
     for name in &request.env_keys {
-        match crate::secrets::read(name) {
+        // 자격 증명 저장소는 사용자 확인 창을 띄우고 기다릴 수 있다 → 비동기 작업 스레드를 막지 않는다.
+        let key = name.clone();
+        let value = tauri::async_runtime::spawn_blocking(move || crate::secrets::read(&key))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+        match value {
             Ok(Some(value)) => {
                 cmd.env(name, value);
             }
@@ -696,7 +738,8 @@ fn test_shell(command: &str, home: Option<&Path>) -> Command {
     }
 }
 
-/// 로그인 셸(`$SHELL -lc`)로 명령 한 줄을 돌린다 — nvm 등 사용자 PATH 를 반영한다. 종료 코드는 그대로.
+/// 로그인 셸(`$SHELL -lc`)로 명령 한 줄을 돌린다. zsh 의 `-lc` 는 `.zshrc`(nvm 등)를 읽지 않지만, 그 PATH 는
+/// `base_command` 가 넣는다 (`tools::load_shell_path`). 종료 코드는 그대로.
 #[cfg(unix)]
 fn login_shell(command: &str, home: Option<&Path>) -> Command {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
@@ -823,11 +866,47 @@ pub async fn cancel_run(runs: State<'_, Runs>, run_id: String) -> Result<bool, S
         None => Ok(false),
         Some(pid) => {
             if let Some(pid) = pid {
-                let _ = tokio::task::spawn_blocking(move || kill_tree_blocking(pid)).await;
+                let _ =
+                    tokio::task::spawn_blocking(move || kill_trees_blocking(&[pid], KILL_GRACE))
+                        .await;
             }
             Ok(true)
         }
     }
+}
+
+/// 중지를 부탁(SIGTERM)하고 강제로 끝내기(SIGKILL)까지 기다리는 시간. CLI 가 대화를 저장하고 끝낼 틈을 준다.
+const KILL_GRACE: Duration = Duration::from_secs(5);
+/// 앱이 끝나거나 업데이트될 때의 유예 — 창이 닫히지 않고 오래 붙들려 있지 않게 짧게 둔다.
+const EXIT_KILL_GRACE: Duration = Duration::from_millis(1500);
+
+/// 프로세스 트리들을 끝낸다. Unix 는 먼저 SIGTERM 을 보내고, `grace` 안에 끝나지 않은 그룹은 SIGKILL 로 끝낸다 —
+/// SIGTERM 을 무시하는 CLI·테스트가 "실행 중"으로 남아 사본을 붙잡지 않게. 모두 끝나면 바로 돌아온다.
+fn kill_trees_blocking(pids: &[u32], grace: Duration) {
+    for pid in pids {
+        kill_tree_blocking(*pid);
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: kill_tree_blocking 과 같다. 신호 0 은 그룹이 남아 있는지만 본다.
+        let alive = |g: &i32| unsafe { libc::kill(*g, 0) } == 0;
+        let deadline = std::time::Instant::now() + grace;
+        let mut left: Vec<i32> = pids.iter().filter_map(|p| group_target(*p)).collect();
+        loop {
+            // 한 번 끝난 그룹은 다시 보지 않는다 — 그 번호를 새로 받은 그룹을 건드리지 않게.
+            left.retain(alive);
+            if left.is_empty() || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for g in left {
+            // SAFETY: 위와 같다. 방금 살아 있던 그룹에만 보낸다.
+            let _ = unsafe { libc::kill(g, libc::SIGKILL) };
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = grace;
 }
 
 fn kill_tree_blocking(pid: u32) {
@@ -1111,6 +1190,47 @@ mod tests {
         // 스스로 0 이 아닌 코드로 끝난 것(sleep 을 못 찾음 등)이 아니라 보낸 SIGTERM 으로 끝났는지 본다.
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}");
+    }
+
+    /// SIGTERM 을 무시하는 프로세스도 유예가 지나면 끝낸다. 무시하지 않으면 유예를 다 기다리지 않는다.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancel_forces_processes_that_ignore_sigterm() {
+        use std::os::unix::process::ExitStatusExt;
+        let tmp = temp("ignore-term");
+        let mut cmd = base_command(Path::new("/bin/sh"), None, None);
+        cmd.args([
+            "-c",
+            "trap '' TERM; echo > ready; while :; do sleep 1; done",
+        ])
+        .current_dir(&tmp);
+        let mut child = cmd.spawn().expect("/bin/sh 를 띄운다");
+        let pid = child.id().expect("돌고 있는 프로세스의 pid");
+        assert!(pid > 1, "{pid}");
+        for _ in 0..200 {
+            if tmp.join("ready").exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(tmp.join("ready").exists());
+        let kill = tokio::task::spawn_blocking(move || {
+            kill_trees_blocking(&[pid], Duration::from_millis(300))
+        });
+        let status = tokio::time::timeout(Duration::from_secs(20), child.wait())
+            .await
+            .expect("강제로 끝낸다")
+            .unwrap();
+        kill.await.unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn endless_lines_are_cut_and_nothing_is_lost() {
+        let mut got = Vec::new();
+        pump_lines_up_to(&b"abcdefgh\n\nxy\r\nend"[..], 5, |l| got.push(l)).await;
+        assert_eq!(got, ["abcde", "fgh", "", "xy", "end"]);
     }
 
     /// 로그인 확인: 종료 코드와 표준 출력을 그대로 돌려준다 (해석은 프런트). git 은 이 저장소의 다른 테스트에도

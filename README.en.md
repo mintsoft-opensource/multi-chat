@@ -46,7 +46,7 @@ To have agents change code as in the video, switch the permission to **Allow edi
 - **Separate work folders** — each agent edits its own copy (git worktree), so changes never mix. This needs a git repository; elsewhere agents run together in the original folder.
 - **Apply what you pick** — review the changes in each answer and apply only the files you choose.
 - **Test comparison** — run your tests in each agent's work folder and see whose changes pass. `node_modules` is linked, not copied, so writes inside it change the original.
-- **Permission modes** — read-only, allow edits or full auto, mapped to each CLI's own flags. In read-only mode Codex runs in its read-only sandbox; other CLIs follow their default confirmation.
+- **Permission modes** — read-only, allow edits or full auto, mapped to each CLI's own flags. In read-only mode Codex runs in its read-only sandbox; other CLIs follow their default confirmation. CLIs that can't receive a permission level, such as OpenCode and Goose, are listed under Permissions in settings.
 
 ### Everyday use
 
@@ -55,6 +55,7 @@ To have agents change code as in the video, switch the permission to **Allow edi
 - **Frequent questions** — save them and type `/` in an empty input box to reuse one.
 - **Search and export** — search every chat (Ctrl/⌘+K) and export to Markdown.
 - **Notifications and badges** — get notified when all answers are in, and see which agents need a login or hit a usage limit.
+- **Shortcuts** — Ctrl/⌘+L goes to the message box for all agents, F6 to the next answer pane.
 - **Custom agents** — add your own CLI command.
 - **API keys** — kept only in the OS credential store and passed only to the process that uses them.
 - **Signed auto-updates**

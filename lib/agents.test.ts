@@ -96,7 +96,7 @@ describe("커스텀 에이전트", () => {
 
   it("{prompt} 가 없으면 stdin, {model} 은 비면 빠진다", () => {
     const def = customToDef({ id: "c2", name: "", program: "x", argsTemplate: "--json --model {model}", parser: "claude", color: "#fff" });
-    expect(def.build(opts())).toEqual({ args: ["--json", "--model"], stdin: "hi\nthere" });
+    expect(def.build(opts())).toEqual({ args: ["--json"], stdin: "hi\nthere" });
     expect(def.build(opts({ model: "m1" })).args).toEqual(["--json", "--model", "m1"]);
     expect(def.name).toBe("x");
   });
@@ -104,6 +104,30 @@ describe("커스텀 에이전트", () => {
   it("splitArgs", () => {
     expect(splitArgs(` -a 'b c'  "d e" f `)).toEqual(["-a", "b c", "d e", "f"]);
     expect(splitArgs("")).toEqual([]);
+  });
+
+  it("질문·모델 글을 그대로 넣는다 — $ 기호나 자리 표시와 같은 글이 있어도", () => {
+    const def = customToDef({ id: "c3", name: "", program: "x", argsTemplate: "-m={model} -p {prompt}", parser: "text", color: "#fff" });
+    const prompt = "a $$ b $& c $' d $` {model}";
+    expect(def.build(opts({ prompt, model: "m$&" })).args).toEqual(["-m=m$&", "-p", prompt]);
+  });
+
+  it("모델이 비면 {model} 의 옵션 이름도 함께 뺀다", () => {
+    const build = (argsTemplate: string, model?: string) =>
+      customToDef({ id: "c4", name: "", program: "x", argsTemplate, parser: "text", color: "#fff" }).build(
+        opts({ prompt: "hi", model }),
+      ).args;
+    expect(build("--model {model} -p {prompt}")).toEqual(["-p", "hi"]);
+    expect(build("--model={model} -p {prompt}")).toEqual(["-p", "hi"]);
+    // 값을 받는지 알 수 없는 다른 옵션은 건드리지 않는다
+    expect(build("--json {model} {prompt}")).toEqual(["--json", "hi"]);
+    expect(build("chat {model} {prompt}")).toEqual(["chat", "hi"]);
+    expect(build("--model {model} -p {prompt}", "m1")).toEqual(["--model", "m1", "-p", "hi"]);
+  });
+
+  it("splitArgs — --이름='띄어 쓴 값' 도 한 인자, 그 밖의 가운데 따옴표는 그대로", () => {
+    expect(splitArgs(`--a="x y" -c k='v w' "" it's`)).toEqual(["--a=x y", "-c", "k=v w", "", "it's"]);
+    expect(splitArgs(`{"a":"b"} -c x="1" -c y=["p","q"]`)).toEqual(['{"a":"b"}', "-c", 'x="1"', "-c", 'y=["p","q"]']);
   });
 });
 

@@ -2201,7 +2201,7 @@ dependencies = [
 
 [[package]]
 name = "multi-chat"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "junction",
  "keyring",

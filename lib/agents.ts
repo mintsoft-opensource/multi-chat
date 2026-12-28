@@ -561,11 +561,14 @@ export const DEFAULT_ENABLED = ["claude", "codex", "gemini", "qwen"];
 export const CUSTOM_COLORS = ["#FF7FA8", "#C26BBF", "#A8A632", "#1FA5B8", "#CFC2A5"];
 export const nextCustomColor = (n: number) => CUSTOM_COLORS[n % CUSTOM_COLORS.length];
 
-/** 따옴표를 존중하는 공백 분리. `-p "a b" 'c d'` → ["-p", "a b", "c d"] */
+/**
+ * 따옴표를 존중하는 공백 분리. `-p "a b" 'c d'` → ["-p", "a b", "c d"], `--x="a b"` → ["--x=a b"].
+ * 띄어쓰기가 없는 가운데 따옴표(`{"a":"b"}`, `-c x="1"`)는 값의 일부일 수 있어 그대로 둔다.
+ */
 export function splitArgs(text: string): string[] {
   const out: string[] = [];
-  const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
-  for (const m of text.matchAll(re)) out.push(m[1] ?? m[2] ?? m[3]);
+  const re = /([^\s"'=]+=)(?:"([^"]*\s[^"]*)"|'([^']*\s[^']*)')(?=\s|$)|"([^"]*)"|'([^']*)'|(\S+)/g;
+  for (const m of text.matchAll(re)) out.push(m[1] ? m[1] + (m[2] ?? m[3]) : (m[4] ?? m[5] ?? m[6]));
   return out;
 }
 
@@ -594,9 +597,13 @@ export function customToDef(c: CustomAgent): AgentDef {
     build: (o) => {
       const template = splitArgs(c.argsTemplate);
       const usesPrompt = template.some((a) => a.includes("{prompt}"));
+      // 모델이 비면 {model} 과 그 옵션 이름(-m·--model)을 함께 뺀다 — 이름만 남으면 다음 인자를 모델로 삼킨다.
+      const noModel = (a: string, next?: string) =>
+        a === "{model}" || /^-[^=]*=\{model\}$/.test(a) || (next === "{model}" && /^(?:-m|--model)$/.test(a));
+      // 한 번에, 함수로 바꾼다 — 질문 속의 "$&"·"$$" 나 "{model}" 이 다시 바뀌지 않게.
       const args = template
-        .flatMap((a) => (a === "{model}" && !o.model ? [] : [a]))
-        .map((a) => a.replaceAll("{prompt}", o.prompt).replaceAll("{model}", o.model ?? ""));
+        .filter((a, i) => o.model || !noModel(a, template[i + 1]))
+        .map((a) => a.replace(/\{(prompt|model)\}/g, (_m, k: string) => (k === "prompt" ? o.prompt : (o.model ?? ""))));
       return { args: [...args, ...o.extraArgs], stdin: usesPrompt ? null : o.prompt };
     },
   };

@@ -18,6 +18,7 @@ import {
   mockAgentAuthStatus,
   mockWorkspaceCapture,
   mockWorkspaceCopies,
+  mockWorkspaceCompare,
   mockWorkspaceDiff,
   mockWorkspaceLink,
   mockWorkspacePrepare,
@@ -35,7 +36,9 @@ import type {
   SecretStatus,
   TestRequest,
   WorkspaceCapture,
+  WorkspaceCompare,
   WorkspaceDiff,
+  WorkspaceSide,
   WorkspaceInfo,
   WorkspaceLinks,
   WorkspaceSync,
@@ -633,6 +636,31 @@ export async function workspaceApply(
 ): Promise<void> {
   if (!isTauri()) return;
   await invoke("workspace_apply", { source, root, base, head, ...(paths ? { paths } : {}) });
+}
+
+/**
+ * workspaceApply 로 적용한 변경을 원래 작업 폴더에서 걷어낸다 (paths 의 뜻은 같다). 적용한 뒤 같은 곳이 바뀌었으면
+ * 아무것도 바꾸지 않고 지금 언어의 오류 글로 거절된다.
+ */
+export async function workspaceUnapply(
+  source: string,
+  root: string,
+  base: string,
+  head: string,
+  paths?: string[],
+): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("workspace_unapply", { source, root, base, head, ...(paths ? { paths } : {}) });
+}
+
+/** 같은 파일을 두 에이전트가 어떻게 남겼는지의 차이 (left 의 결과 → right 의 결과). */
+export async function workspaceCompare(
+  left: WorkspaceSide,
+  right: WorkspaceSide,
+  path: string,
+): Promise<WorkspaceCompare> {
+  if (!isTauri()) return mockWorkspaceCompare(left, right, path);
+  return invoke<WorkspaceCompare>("workspace_compare", { left, right, path });
 }
 
 /** 그 대화의 에이전트 worktree 를 모두 지금 원래 폴더 상태로 되돌린다. 맞춘 개수와 옮기지 못한 큰 새 파일. */

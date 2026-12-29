@@ -55,6 +55,8 @@ pub fn run() {
             workspace::workspace_settle,
             workspace::workspace_diff,
             workspace::workspace_apply,
+            workspace::workspace_unapply,
+            workspace::workspace_compare,
             workspace::workspace_sync,
             workspace::workspace_remove,
             workspace::workspace_copies,

@@ -45,6 +45,8 @@ To have agents change code as in the video, switch the permission to **Allow edi
 
 - **Separate work folders** — each agent edits its own copy (git worktree), so changes never mix. This needs a git repository; elsewhere agents run together in the original folder.
 - **Apply what you pick** — review the changes in each answer and apply only the files you choose.
+- **Undo apply** — take applied changes back out of the original folder, all at once or one file at a time. If you've since edited the same lines, nothing is touched and you're told why.
+- **Compare changes** — see in one table which agent changed which file, and view the difference between two agents' versions of the same file.
 - **Test comparison** — run your tests in each agent's work folder and see whose changes pass. `node_modules` is linked, not copied, so writes inside it change the original.
 - **Permission modes** — read-only, allow edits or full auto, mapped to each CLI's own flags. In read-only mode Codex runs in its read-only sandbox; other CLIs follow their default confirmation. CLIs that can't receive a permission level, such as OpenCode and Goose, are listed under Permissions in settings.
 

@@ -14,9 +14,11 @@ import type {
   SecretStatus,
   TestRequest,
   WorkspaceCapture,
+  WorkspaceCompare,
   WorkspaceDiff,
   WorkspaceInfo,
   WorkspaceLinks,
+  WorkspaceSide,
   WorkspaceSync,
 } from "./tools";
 
@@ -181,22 +183,47 @@ export async function mockWorkspacePrepare(source: string, chatId: string, agent
   return { root: `${source}\\.multi-chat\\${chatId.slice(0, 8)}\\${agentId}`, dir: source, head: nextCommit() };
 }
 
+const isCodex = (root: string) => /[\\/]codex$/.test(root);
+
 export async function mockWorkspaceCapture(root: string, _base: string): Promise<WorkspaceCapture> {
+  // 견주기를 데모에서도 볼 수 있게: app.ts 는 모두 같고, README 는 에이전트마다 다르고, 로고는 Codex 만 만들지 않는다.
   return {
     head: nextCommit(),
     // 한 에이전트(Codex)만 큰 새 파일을 만든 것으로 친다 — 적용에서 빠진 파일 안내를 데모에서도 볼 수 있게.
-    ...(/[\\/]codex$/.test(root) ? { skipped: ["data/embeddings.bin", "build/app-debug.apk"] } : {}),
+    ...(isCodex(root) ? { skipped: ["data/embeddings.bin", "build/app-debug.apk"] } : {}),
     files: [
       // 줄 수는 mockWorkspaceDiff 의 차이와 맞춘다.
-      { path: "src/app.ts", status: "M", added: 6, removed: 1 },
-      { path: "src/feature/new-file.ts", status: "A", added: 3, removed: 0 },
-      { path: "README.md", status: "M", added: 2, removed: 1 },
-      { path: "docs/logo.png", status: "A", added: null, removed: null },
+      { path: "src/app.ts", status: "M", added: 6, removed: 1, blob: "app" },
+      { path: "src/feature/new-file.ts", status: "A", added: 3, removed: 0, blob: `feature:${root}` },
+      { path: "README.md", status: "M", added: 2, removed: 1, blob: `readme:${root}` },
+      ...(isCodex(root)
+        ? []
+        : [{ path: "docs/logo.png", status: "A" as const, added: null, removed: null, blob: "logo" }]),
     ],
   };
 }
 
-export async function mockWorkspaceDiff(_root: string, base: string, head: string): Promise<WorkspaceDiff> {
+export async function mockWorkspaceCompare(
+  left: WorkspaceSide,
+  right: WorkspaceSide,
+  path: string,
+): Promise<WorkspaceCompare> {
+  const name = (side: WorkspaceSide) => side.root.split(/[\\/]/).pop();
+  const text = [
+    `diff --git a/${path} b/${path}`,
+    "index 1111111..2222222 100644",
+    `--- a/${path}`,
+    `+++ b/${path}`,
+    "@@ -1,3 +1,3 @@",
+    " # Demo",
+    `-Line by ${name(left)}`,
+    `+Line by ${name(right)}`,
+    " Another line",
+  ].join("\n");
+  return { text, truncated: false, sameBase: true };
+}
+
+export async function mockWorkspaceDiff(root: string, base: string, head: string): Promise<WorkspaceDiff> {
   const text = [
     `diff --git a/src/app.ts b/src/app.ts`,
     `index ${base.slice(0, 7)}..${head.slice(0, 7)} 100644`,
@@ -231,9 +258,13 @@ export async function mockWorkspaceDiff(_root: string, base: string, head: strin
     "-Old line",
     "+New line",
     "+Another line",
-    "diff --git a/docs/logo.png b/docs/logo.png",
-    "new file mode 100644",
-    "Binary files /dev/null and b/docs/logo.png differ",
+    ...(isCodex(root)
+      ? []
+      : [
+          "diff --git a/docs/logo.png b/docs/logo.png",
+          "new file mode 100644",
+          "Binary files /dev/null and b/docs/logo.png differ",
+        ]),
   ].join("\n");
   return { text, truncated: false };
 }

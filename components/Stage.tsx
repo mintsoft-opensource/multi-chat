@@ -12,6 +12,7 @@ import {
   LoaderCircle,
   RefreshCw,
   Star,
+  Table2,
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { PRESETS, type AgentDef } from "@/lib/agents";
@@ -30,6 +31,7 @@ import { ReviewIcon, RoundTag, roundTitle, stripButton, stripOff, stripOn } from
 import { RoundTests } from "./RoundTests";
 import { SavePromptButton } from "./SavedPrompts";
 import { AgentTip, Button, floatClass, rovingKeyDown } from "./ui";
+import { canCompareChanges, openChanges } from "./WorkspaceChanges";
 
 export type StageMode = "setup" | "welcome" | "panes";
 
@@ -633,6 +635,7 @@ function RoundHeader({ race, now, visible }: { race: Race; now: number; visible:
   const fastest = entries.find(([, e]) => e.rank === 1);
   const fastestDef = useAgent(fastest?.[0] ?? "");
   const testable = useApp((s) => testTargets(s, round.id).length > 0);
+  const comparable = useApp((s) => canCompareChanges(s, round.id));
   const progress =
     total === 1
       ? t(STATE_LABEL[entries[0][1].turn.status])
@@ -696,8 +699,21 @@ function RoundHeader({ race, now, visible }: { race: Race; now: number; visible:
                 <RoundTools race={race} visible={visible} />
               </div>
             )}
-            {/* 에이전트 작업 폴더에서 실행한 답이 있으면 그 폴더마다 테스트를 돌려 견준다. */}
-            <RoundTests roundId={round.id} />
+            {/* 에이전트 작업 폴더에서 실행한 답이 있으면 바꾼 파일을 견주고, 그 폴더마다 테스트를 돌려 견준다. */}
+            <div className="flex min-w-0 flex-wrap items-center gap-x-1 gap-y-0.5">
+              {comparable && (
+                <button
+                  type="button"
+                  title={t("changes.compareTitle")}
+                  onClick={() => openChanges({ roundId: round.id })}
+                  className={clsx(stripButton, stripOn)}
+                >
+                  <Table2 aria-hidden />
+                  {t("changes.compare")}
+                </button>
+              )}
+              <RoundTests roundId={round.id} />
+            </div>
           </div>
         )}
       </div>

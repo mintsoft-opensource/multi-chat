@@ -12,10 +12,12 @@ import {
   LoaderCircle,
   Split,
   TriangleAlert,
+  Undo2,
 } from "lucide-react";
 import { create } from "zustand";
 import { allAgents, type AgentDef } from "@/lib/agents";
 import { formatNumber, relocalize, t as tr, tn, useT, type MessageKey } from "@/lib/i18n";
+import { roundTurn } from "@/lib/race";
 import { appliedPaths, useApp, type FileChange, type Turn, type TurnWorkspace } from "@/lib/store";
 import { WORKSPACE_SKIP_LIMIT } from "@/lib/tools";
 import { formatBytes } from "./Attachments";
@@ -30,12 +32,21 @@ import { Button } from "./ui";
  * 색은 더한 줄(+)과 지운 줄(−)의 숫자에만 쓴다 — 면이나 가장자리에는 싣지 않는다.
  */
 
-export interface ChangesTarget {
-  agentId: string;
-  turnId: string;
+/** 두 에이전트의 결과를 견줄 파일. */
+export interface FileCompare {
+  path: string;
+  left: string;
+  right: string;
 }
 
-/** 열려 있는 "변경 보기" — 어느 에이전트의 어느 답변인지. 화면 상태라 스토어가 아니라 여기 둔다. */
+/**
+ * 답변 하나의 변경(path = 처음에 옮겨 갈 파일), 또는 한 질문의 변경 견주기(표, compare 가 있으면 그 파일의 두 결과).
+ */
+export type ChangesTarget =
+  | { agentId: string; turnId: string; path?: string }
+  | { roundId: string; compare?: FileCompare };
+
+/** 열려 있는 "변경 보기". 화면 상태라 스토어가 아니라 여기 둔다. */
 export const useChangesTarget = create<{ target: ChangesTarget | null }>(() => ({ target: null }));
 export const openChanges = (target: ChangesTarget | null) => useChangesTarget.setState({ target });
 
@@ -59,6 +70,15 @@ export function changeState(turn: Turn | undefined): ChangeState | null {
   if (ws.pending) return "pending";
   if (!ws.head) return "failed";
   return ws.files?.length ? "changed" : "none";
+}
+
+/** 그 질문에서 견줄 변경이 있는지 — 파일을 바꾼 에이전트가 둘 이상. */
+export function canCompareChanges(
+  s: Pick<ReturnType<typeof useApp.getState>, "rounds" | "conversations">,
+  roundId: string,
+): boolean {
+  const ids = s.rounds.find((r) => r.id === roundId)?.agentIds ?? [];
+  return ids.filter((id) => changeState(roundTurn(s.conversations[id], roundId)) === "changed").length > 1;
 }
 
 /** 바뀐 파일 수와 더한 줄·지운 줄의 합 (바이너리는 줄 수가 없어 0 으로 센다). */
@@ -148,6 +168,7 @@ export function SkippedNote({ paths: raw, className }: { paths: readonly string[
  * paths 를 주면 그 가운데 아직 적용하지 않은 파일만 적용한다 ("선택한 N개 적용" — 대화상자에서 파일을 골랐을 때).
  * 없으면 아직 적용하지 않은 파일 전부. 일부만 적용한 턴은 "5개 중 3개 적용함"과 남은 파일을 적용하는 단추를 함께 보인다
  * (infoLast = 그 글을 단추 뒤에 둔다).
+ * 적용한 것이 있으면 "적용 되돌리기"도 함께 둔다 — 같은 자리에서 한 번 묻고, 그 턴에서 적용한 파일을 모두 걷어낸다.
  * fallbackFocusId = 적용·취소 뒤에 돌아갈 단추가 없거나 꺼져 있을 때 포커스를 넘길 요소의 id (대화상자의 "모두 고르기").
  */
 export function ApplyControl({
@@ -166,7 +187,7 @@ export function ApplyControl({
   className?: string;
 }) {
   const t = useT();
-  const [confirming, setConfirming] = useState(false);
+  const [confirming, setConfirming] = useState<"apply" | "undo" | null>(null);
   const [busy, setBusy] = useState(false);
   const start = useRef<HTMLButtonElement>(null);
   /** 적용한 결과를 적은 글 ("원래 폴더에 적용함" · "N개 중 M개 적용함") — 포커스가 갈 단추가 없을 때 여기로 보낸다. */
@@ -174,7 +195,7 @@ export function ApplyControl({
   const ws = turn.workspace;
   /** 같은 질문의 다른 답에서 이미 적용한 파일과 겹치면 "이름, 이름" — 두 답이 섞이기 전에 확인 줄에서 알린다. */
   const overlap = useApp((s) => {
-    if (!confirming || !ws || !turn.roundId) return "";
+    if (confirming !== "apply" || !ws || !turn.roundId) return "";
     const mine = new Set(applyProgress(ws).rest.filter((p) => !paths || paths.includes(p)));
     return Object.entries(s.conversations)
       .filter(
@@ -193,9 +214,73 @@ export function ApplyControl({
   const todo = paths ? rest.filter((p) => paths.includes(p)) : rest;
   const count = todo.length;
 
+  /**
+   * 묻는 줄을 접고, 사라진 단추 대신 처음의 적용 단추로 포커스를 돌려준다. 그 단추가 없거나(전부 적용함) 꺼져 있으면
+   * (고른 파일이 남지 않음) 포커스가 갈 곳을 잃지 않게 넘겨받은 자리(fallbackFocusId)로, 그것도 없으면 결과 글로 보낸다.
+   */
+  const back = () => {
+    setConfirming(null);
+    requestAnimationFrame(() => {
+      const button = start.current;
+      if (button && !button.disabled) return button.focus();
+      const fallback = fallbackFocusId ? document.getElementById(fallbackFocusId) : null;
+      (fallback ?? note.current)?.focus();
+    });
+  };
+  const undo = confirming === "undo";
+  const run = async () => {
+    setBusy(true);
+    // 결과(성공·충돌 등)는 스토어가 알림으로 알린다. 턴에 적용한 파일이 남거나 빠져 아래의 상태로 바뀐다.
+    const { applyWorkspace, undoApply } = useApp.getState();
+    if (undo) await undoApply(turn.agentId, turn.id);
+    else await applyWorkspace(turn.agentId, turn.id, paths ? todo : undefined);
+    setBusy(false);
+    back();
+  };
+
+  if (confirming)
+    return (
+      <div
+        role="group"
+        aria-label={t(undo ? "changes.undo" : "changes.apply")}
+        data-own-escape
+        onKeyDown={(e) => {
+          if (e.key !== "Escape" || busy) return;
+          e.stopPropagation();
+          back();
+        }}
+        className={clsx("flex min-w-0 flex-wrap items-center justify-end gap-x-3 gap-y-2", className)}
+      >
+        <p className="min-w-0 flex-1 text-[13px] leading-5 break-keep text-fg">
+          {undo ? tn("changes.undoConfirm", done, { name }) : tn("changes.applyConfirm", count, { name })}
+          {undo && <span className="block text-xs text-fg-2">{t("changes.undoNote")}</span>}
+          {overlap && <span className="block text-warn">{t("changes.applyOverlap", { names: overlap })}</span>}
+          <span title={ws.source} className="block truncate font-mono text-[12px] text-fg-3">
+            {shortPath(ws.source, 56)}
+          </span>
+        </p>
+        <span className="flex shrink-0 gap-1.5">
+          <Button size="sm" variant="primary" autoFocus disabled={busy} onClick={() => void run()}>
+            {busy && <LoaderCircle aria-hidden className="size-3.5 animate-spin" />}
+            {t(undo ? (busy ? "changes.undoing" : "common.undo") : busy ? "changes.applying" : "changes.applyDo")}
+          </Button>
+          <Button size="sm" variant="ghost" disabled={busy} onClick={back}>
+            {t("common.cancel")}
+          </Button>
+        </span>
+      </div>
+    );
+
+  const undoButton = done > 0 && ws.head && (
+    <Button size="sm" variant="ghost" onClick={() => setConfirming("undo")}>
+      <Undo2 aria-hidden className="size-3.5" />
+      {t("changes.undo")}
+    </Button>
+  );
   // 다 적용했는지는 적용한 파일 목록(appliedPaths)으로만 가린다 — 적용 시각은 일부만 적용해도 남으므로 글에만 쓴다.
   if (!rest.length && (total > 0 || ws.appliedAt))
     return (
+      <span className="flex flex-wrap items-center gap-x-1">
       <p
         ref={note}
         tabIndex={-1}
@@ -206,59 +291,8 @@ export function ApplyControl({
         <CircleCheck aria-hidden className="size-3.5 shrink-0 text-ok" />
         {ws.appliedAt ? t("changes.applied", { time: shortTime(ws.appliedAt) }) : t("changes.appliedMark")}
       </p>
-    );
-
-  /**
-   * 묻는 줄을 접고, 사라진 단추 대신 처음의 적용 단추로 포커스를 돌려준다. 그 단추가 없거나(전부 적용함) 꺼져 있으면
-   * (고른 파일이 남지 않음) 포커스가 갈 곳을 잃지 않게 넘겨받은 자리(fallbackFocusId)로, 그것도 없으면 결과 글로 보낸다.
-   */
-  const back = () => {
-    setConfirming(false);
-    requestAnimationFrame(() => {
-      const button = start.current;
-      if (button && !button.disabled) return button.focus();
-      const fallback = fallbackFocusId ? document.getElementById(fallbackFocusId) : null;
-      (fallback ?? note.current)?.focus();
-    });
-  };
-  const apply = async () => {
-    setBusy(true);
-    // 결과(성공·충돌 등)는 스토어가 알림으로 알린다. 적용됐으면 턴에 적용한 파일이 남아 위의 상태로 바뀐다.
-    await useApp.getState().applyWorkspace(turn.agentId, turn.id, paths ? todo : undefined);
-    setBusy(false);
-    back();
-  };
-
-  if (confirming)
-    return (
-      <div
-        role="group"
-        aria-label={t("changes.apply")}
-        data-own-escape
-        onKeyDown={(e) => {
-          if (e.key !== "Escape" || busy) return;
-          e.stopPropagation();
-          back();
-        }}
-        className={clsx("flex min-w-0 flex-wrap items-center justify-end gap-x-3 gap-y-2", className)}
-      >
-        <p className="min-w-0 flex-1 text-[13px] leading-5 break-keep text-fg">
-          {tn("changes.applyConfirm", count, { name })}
-          {overlap && <span className="block text-warn">{t("changes.applyOverlap", { names: overlap })}</span>}
-          <span title={ws.source} className="block truncate font-mono text-[12px] text-fg-3">
-            {shortPath(ws.source, 56)}
-          </span>
-        </p>
-        <span className="flex shrink-0 gap-1.5">
-          <Button size="sm" variant="primary" autoFocus disabled={busy} onClick={() => void apply()}>
-            {busy && <LoaderCircle aria-hidden className="size-3.5 animate-spin" />}
-            {busy ? t("changes.applying") : t("changes.applyDo")}
-          </Button>
-          <Button size="sm" variant="ghost" disabled={busy} onClick={back}>
-            {t("common.cancel")}
-          </Button>
-        </span>
-      </div>
+      {undoButton}
+      </span>
     );
 
   const ready = !ws.pending && !!ws.head && count > 0;
@@ -285,11 +319,12 @@ export function ApplyControl({
         size="sm"
         disabled={!ready}
         title={ws.pending ? t("changes.pending") : paths && !count ? t("changes.pickNone") : undefined}
-        onClick={() => setConfirming(true)}
+        onClick={() => setConfirming("apply")}
       >
         <FolderInput aria-hidden className="size-3.5" />
         {paths ? tn("changes.applySelected", count) : done > 0 ? tn("changes.applyRest", count) : t("changes.apply")}
       </Button>
+      {undoButton}
     </>
   );
 }

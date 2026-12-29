@@ -47,6 +47,8 @@ const bridge = vi.hoisted(() => ({
   ),
   workspaceDiff: vi.fn(async () => ({ text: "diff --git a/a.ts b/a.ts", truncated: false })),
   workspaceApply: vi.fn(async () => {}),
+  workspaceUnapply: vi.fn(async () => {}),
+  workspaceCompare: vi.fn(async () => ({ text: "diff", truncated: false, sameBase: true })),
   workspaceSync: vi.fn(async (): Promise<{ synced: number; skipped?: string[] }> => ({ synced: 2 })),
   workspaceRemove: vi.fn(async () => 1),
 }));
@@ -956,5 +958,128 @@ describe("바뀐 내용 보기·적용·맞추기·지우기", () => {
     expect(await applied).toBe(false);
     await settle();
     expect(bridge.workspaceRemove).toHaveBeenCalledWith([id]);
+  });
+});
+
+describe("적용 되돌리기", () => {
+  /** 두 파일을 바꾼 턴. paths 가 있으면 그 파일만 원래 폴더에 적용해 둔다. */
+  const appliedTurn = async (paths?: string[]) => {
+    st().broadcast("고쳐 줘");
+    await settle();
+    expect(await st().applyWorkspace("claude", lastTurn().id, paths)).toBe(true);
+    return lastTurn().id;
+  };
+  const savedWorkspace = (chatId = st().activeChat!) =>
+    JSON.parse(disk.get(chatId)!).conversations.claude.turns[0].workspace;
+
+  it("전부 되돌리면 적용하지 않은 상태로 돌아가고, 다시 열어도 그대로이며, 다시 적용할 수 있다", async () => {
+    const id = await appliedTurn();
+    expect(await st().undoApply("claude", id)).toBe(true);
+    // 턴의 변경 전체라 경로 없이 보낸다
+    expect(bridge.workspaceUnapply).toHaveBeenCalledWith("D:\\work", "D:\\wt\\claude", "base1", "head1");
+    expect(lastTurn().workspace).toMatchObject({ applied: [] });
+    expect(lastTurn().workspace).not.toHaveProperty("appliedAt");
+    expect(lastToast()).toBe("Claude Code의 변경 파일 2개를 원래 폴더에서 되돌렸습니다");
+    await settle();
+    expect(savedWorkspace().applied).toEqual([]);
+
+    const chatId = st().activeChat!;
+    st().newChat();
+    useApp.setState({ stash: {} });
+    st().openChat(chatId);
+    await settle();
+    expect(lastTurn().workspace).toMatchObject({ applied: [] });
+    expect(await st().applyWorkspace("claude", id)).toBe(true);
+    expect(lastTurn().workspace?.applied).toEqual(["a.ts", "b.ts"]);
+  });
+
+  it("고른 파일만 되돌리고, 적용하지 않은 파일은 보내지 않는다", async () => {
+    const id = await appliedTurn();
+    expect(await st().undoApply("claude", id, ["b.ts", "nope.ts"])).toBe(true);
+    expect(bridge.workspaceUnapply).toHaveBeenCalledWith("D:\\work", "D:\\wt\\claude", "base1", "head1", ["b.ts"]);
+    expect(lastTurn().workspace).toMatchObject({ applied: ["a.ts"], appliedAt: expect.any(Number) });
+    expect(await st().undoApply("claude", id, ["b.ts"])).toBe(false);
+    // 남은 것 전부 — 턴의 일부이므로 경로를 보낸다
+    expect(await st().undoApply("claude", id)).toBe(true);
+    expect(bridge.workspaceUnapply).toHaveBeenLastCalledWith("D:\\work", "D:\\wt\\claude", "base1", "head1", ["a.ts"]);
+    expect(bridge.workspaceUnapply).toHaveBeenCalledTimes(2);
+  });
+
+  it("적용 시각만 있는 예전 기록도 되돌린다", async () => {
+    const id = await appliedTurn();
+    const claude = st().conversations.claude;
+    const { applied: _gone, ...old } = lastTurn().workspace!;
+    useApp.setState({ conversations: { claude: { ...claude, turns: [{ ...lastTurn(), workspace: old }] } } });
+    expect(await st().undoApply("claude", id)).toBe(true);
+    expect(lastTurn().workspace).toMatchObject({ applied: [] });
+  });
+
+  it("걷어낼 수 없으면 까닭을 알리고 적용한 상태 그대로 둔다", async () => {
+    const id = await appliedTurn();
+    bridge.workspaceUnapply.mockRejectedValueOnce("a.ts: patch does not apply");
+    expect(await st().undoApply("claude", id)).toBe(false);
+    expect(lastTurn().workspace?.applied).toEqual(["a.ts", "b.ts"]);
+    expect(st().toasts.at(-1)).toMatchObject({
+      tone: "danger",
+      text: "적용을 되돌리지 못했습니다: a.ts: patch does not apply",
+    });
+  });
+
+  it("적용하거나 되돌리는 중에는 겹쳐 하지 않는다", async () => {
+    const id = await appliedTurn(["a.ts"]);
+    let finish!: () => void;
+    bridge.workspaceUnapply.mockImplementationOnce(() => new Promise((r) => (finish = () => r(undefined))));
+    const undoing = st().undoApply("claude", id);
+    expect(await st().undoApply("claude", id)).toBe(false);
+    expect(await st().applyWorkspace("claude", id)).toBe(false);
+    finish();
+    expect(await undoing).toBe(true);
+    expect(bridge.workspaceUnapply).toHaveBeenCalledTimes(1);
+  });
+
+  it("적용 알림의 되돌리기는 방금 적용한 파일만 되돌린다 — 다른 대화로 옮긴 뒤에도", async () => {
+    const id = await appliedTurn(["a.ts"]);
+    await st().applyWorkspace("claude", id, ["b.ts"]);
+    const undo = st().toasts.at(-1)!.action!;
+    expect(undo.label).toBe("되돌리기");
+    const chatId = st().activeChat!;
+    const memory = st().conversations;
+    st().newChat();
+    useApp.setState((s) => ({
+      stash: { ...s.stash, [chatId]: { conversations: memory, rounds: [], roundSeq: 1, focused: null } as never },
+    }));
+    undo.run();
+    await settle();
+    expect(bridge.workspaceUnapply).toHaveBeenCalledWith("D:\\work", "D:\\wt\\claude", "base1", "head1", ["b.ts"]);
+    expect(savedWorkspace(chatId).applied).toEqual(["a.ts"]);
+  });
+
+  it("그 대화가 메모리에 없으면 열고 다시 하라고 알리고, 폴더는 건드리지 않는다", async () => {
+    await appliedTurn();
+    const undo = st().toasts.at(-1)!.action!;
+    st().newChat();
+    await settle();
+    useApp.setState({ stash: {} });
+    undo.run();
+    await settle();
+    expect(bridge.workspaceUnapply).not.toHaveBeenCalled();
+    expect(lastToast()).toBe("적용을 되돌리지 못했습니다. 적용한 대화를 열고 다시 시도하세요");
+  });
+});
+
+describe("변경 견주기", () => {
+  it("같은 질문에 답한 두 턴의 끝 상태로 견주고, 확인 중이거나 답이 없으면 거절한다", async () => {
+    useApp.setState({ selected: ["claude", "codex"] });
+    st().broadcast("고쳐 줘");
+    await settle();
+    const round = st().rounds.at(-1)!.id;
+    const side = (agent: string) => ({ root: `D:\\wt\\${agent}`, base: "base1", head: "head1" });
+    await st().loadWorkspaceCompare(round, "claude", "codex", "a.ts");
+    expect(bridge.workspaceCompare).toHaveBeenCalledWith(side("claude"), side("codex"), "a.ts");
+    await expect(st().loadWorkspaceCompare(round, "claude", "gemini", "a.ts")).rejects.toThrow();
+    const { claude, codex } = st().conversations;
+    const pending = { ...codex.turns[0], workspace: { ...codex.turns[0].workspace!, pending: true as const } };
+    useApp.setState({ conversations: { claude, codex: { ...codex, turns: [pending] } } });
+    await expect(st().loadWorkspaceCompare(round, "claude", "codex", "a.ts")).rejects.toThrow("확인하는 중");
   });
 });

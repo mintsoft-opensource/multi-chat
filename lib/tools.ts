@@ -65,6 +65,11 @@ export interface FileChange {
   status: "A" | "M" | "D" | "R";
   added: number | null;
   removed: number | null;
+  /**
+   * 턴이 끝났을 때 이 파일의 내용을 가리키는 값 — 다른 에이전트의 같은 파일과 결과가 같은지 견줄 때만 쓴다.
+   * 지운 파일과 예전 기록에는 없다.
+   */
+  blob?: string;
 }
 
 /**
@@ -125,6 +130,19 @@ export interface WorkspaceLinks {
 export interface WorkspaceDiff {
   text: string;
   truncated: boolean;
+}
+
+/** 한 파일을 두 에이전트가 어떻게 다르게 남겼는지 (왼쪽 결과 → 오른쪽 결과). */
+export interface WorkspaceCompare extends WorkspaceDiff {
+  /** 두 턴이 같은 내용에서 시작했는지. 아니면 차이에 이 질문 전부터 다르던 것도 들어 있다. */
+  sameBase: boolean;
+}
+
+/** 견줄 한쪽 — 한 에이전트의 한 턴. */
+export interface WorkspaceSide {
+  root: string;
+  base: string;
+  head: string;
 }
 
 /** 첨부 파일 — 백엔드가 앱의 첨부 폴더로 복사해 둔 사본. path 는 그 사본의 절대 경로. */

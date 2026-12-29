@@ -12,7 +12,7 @@ mod links;
 
 use crate::i18n::{tr, trf};
 use links::{link_in, recorded_links, relink, remove_tree, unlink, unlink_all, unlink_copies};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
@@ -153,6 +153,10 @@ pub struct FileChange {
     pub added: Option<u32>,
     /// 지운 줄 수. 바이너리 파일이면 None.
     pub removed: Option<u32>,
+    /// 턴이 끝났을 때 이 파일의 `모드:blob id` — 다른 에이전트의 같은 파일과 결과가 같은지 견줄 때만 쓴다.
+    /// 지운 파일이면 None 이고 JSON 에 넣지 않는다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blob: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -183,6 +187,16 @@ pub struct WorkspaceLinks {
 pub struct WorkspaceDiff {
     pub text: String,
     pub truncated: bool,
+}
+
+/// `workspace_compare` 의 결과 — 한 파일의 두 에이전트 결과 사이의 차이.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceCompare {
+    pub text: String,
+    pub truncated: bool,
+    /// 두 턴이 같은 내용에서 시작했는지. 아니면 차이에 이 질문 전부터 다르던 것도 들어 있다.
+    pub same_base: bool,
 }
 
 struct Git {
@@ -1071,20 +1085,56 @@ fn parse_changes(name_status: &str, numstat: &str) -> Vec<FileChange> {
             status,
             added,
             removed,
+            blob: None,
         });
     }
     files
 }
 
+/// `diff-tree --raw -z` 출력에서 새 경로 → `모드:blob id`. 지운 파일은 넣지 않는다.
+fn parse_blobs(raw: &str) -> BTreeMap<&str, String> {
+    let mut blobs = BTreeMap::new();
+    let mut it = raw.split('\0');
+    // `:<옛 모드> <새 모드> <옛 id> <새 id> <상태>` NUL 경로 NUL (이름 바꿈·복사는 옛 경로 NUL 새 경로 NUL)
+    while let Some(meta) = it.next().and_then(|m| m.strip_prefix(':')) {
+        let cols: Vec<&str> = meta.split(' ').collect();
+        let [_, mode, _, id, code] = cols[..] else {
+            break;
+        };
+        if code.starts_with(['R', 'C']) {
+            it.next();
+        }
+        let Some(path) = it.next() else {
+            break;
+        };
+        if !code.starts_with('D') {
+            blobs.insert(path, format!("{mode}:{id}"));
+        }
+    }
+    blobs
+}
+
 fn changed_files(git: &Git, dir: &Path, base: &str, head: &str) -> Result<Vec<FileChange>, String> {
     // diff-tree(plumbing)는 사용자의 diff 설정(외부 diff·textconv 등)을 타지 않는다.
     let diff = |format: &str| {
-        stdout_of(
-            git.cmd(Some(dir))
-                .args(["diff-tree", "-r", "-z", "-M", format, base, head]),
-        )
+        stdout_of(git.cmd(Some(dir)).args([
+            "diff-tree",
+            "-r",
+            "-z",
+            "-M",
+            "--no-abbrev",
+            format,
+            base,
+            head,
+        ]))
     };
-    Ok(parse_changes(&diff("--name-status")?, &diff("--numstat")?))
+    let mut files = parse_changes(&diff("--name-status")?, &diff("--numstat")?);
+    let raw = diff("--raw")?;
+    let mut blobs = parse_blobs(&raw);
+    for file in &mut files {
+        file.blob = blobs.remove(file.path.as_str());
+    }
+    Ok(files)
 }
 
 /// `base`..`head` 에서 `paths` 만 적용할 때 쓸 pathspec (글자 그대로 — `--literal-pathspecs` 와 함께 쓴다).
@@ -1292,27 +1342,41 @@ fn diff_in(git: &Git, root: &Path, base: &str, head: &str) -> Result<WorkspaceDi
     check_rev(base)?;
     check_rev(head)?;
     ensure_worktree(root)?;
+    diff_text(git, root, base, head, &[])
+}
+
+/// 두 커밋의 통합 차이 글 (`DIFF_LIMIT` 까지). `paths` 가 있으면 글자 그대로 그 경로만.
+fn diff_text(
+    git: &Git,
+    root: &Path,
+    from: &str,
+    to: &str,
+    paths: &[String],
+) -> Result<WorkspaceDiff, String> {
     // 화면은 `a/`·`b/` 머리가 붙은 꾸밈 없는 diff 를 읽는다 — 사용자의 diff 설정(noprefix·textconv·외부
     // diff·색)이 모양을 바꾸지 않게 하나하나 끈다.
     let (bytes, truncated) = read_limited(
-        git.cmd(Some(root)).args([
-            "-c",
-            "diff.noprefix=false",
-            "-c",
-            "diff.mnemonicPrefix=false",
-            "-c",
-            "color.ui=never",
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            "-M",
-            base,
-            head,
-            "--",
-        ]),
+        git.cmd(Some(root))
+            .args([
+                "--literal-pathspecs",
+                "-c",
+                "diff.noprefix=false",
+                "-c",
+                "diff.mnemonicPrefix=false",
+                "-c",
+                "color.ui=never",
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "-M",
+                from,
+                to,
+                "--",
+            ])
+            .args(paths),
         DIFF_LIMIT,
     )
     .map_err(|e| {
@@ -1327,6 +1391,55 @@ fn diff_in(git: &Git, root: &Path, base: &str, head: &str) -> Result<WorkspaceDi
     })
 }
 
+/// 한 턴이 남긴 상태 — 사본 폴더와 그 턴의 시작(base)·끝(head) 커밋.
+struct TurnState<'a> {
+    root: &'a Path,
+    base: &'a str,
+    head: &'a str,
+}
+
+/// 두 에이전트가 같은 파일을 어떻게 다르게 남겼는지: `left` 의 결과 → `right` 의 결과. 읽기만 한다.
+/// 한 저장소의 사본들은 커밋을 함께 갖고 있어 한쪽에서 두 커밋을 모두 읽을 수 있다.
+fn compare_in(
+    git: &Git,
+    left: &TurnState,
+    right: &TurnState,
+    path: &str,
+) -> Result<WorkspaceCompare, String> {
+    for rev in [left.base, left.head, right.base, right.head] {
+        check_rev(rev)?;
+    }
+    let common = |root: &Path| worktree_common(git, root).ok_or_else(gone);
+    if !same_dir(&common(left.root)?, &common(right.root)?) {
+        return Err(tr(
+            "두 에이전트 작업 폴더가 서로 다른 저장소의 것이라 견줄 수 없습니다",
+            "These agent work folders belong to different repositories, so they can't be compared",
+        )
+        .into());
+    }
+    let tree = |rev: &str| {
+        text(git.cmd(Some(left.root)).args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{rev}^{{tree}}"),
+        ]))
+        .map_err(|e| {
+            trf!(
+                "바뀐 내용을 읽지 못했습니다: {e}",
+                "Couldn't read the changes: {e}"
+            )
+        })
+    };
+    let same_base = tree(left.base)? == tree(right.base)?;
+    let diff = diff_text(git, left.root, left.head, right.head, &[path.to_string()])?;
+    Ok(WorkspaceCompare {
+        text: diff.text,
+        truncated: diff.truncated,
+        same_base,
+    })
+}
+
 /// `paths` 가 있으면 그 파일(구간의 바뀐 파일 목록의 새 경로)만, 없으면 구간 전체를 적용한다.
 fn apply_in(
     git: &Git,
@@ -1336,6 +1449,30 @@ fn apply_in(
     head: &str,
     paths: Option<&[String]>,
 ) -> Result<(), String> {
+    patch_in(git, source, &TurnState { root, base, head }, paths, false)
+}
+
+/// `apply_in` 으로 원래 폴더에 넣은 변경을 걷어낸다 — 같은 패치를 거꾸로. 적용한 뒤 같은 곳이 바뀌었으면
+/// 아무것도 바꾸지 않고 거절한다 (사용자가 고친 것을 지우지 않는다). 다른 곳을 고친 것은 그대로 남는다.
+fn unapply_in(
+    git: &Git,
+    source: &Path,
+    root: &Path,
+    base: &str,
+    head: &str,
+    paths: Option<&[String]>,
+) -> Result<(), String> {
+    patch_in(git, source, &TurnState { root, base, head }, paths, true)
+}
+
+fn patch_in(
+    git: &Git,
+    source: &Path,
+    turn: &TurnState,
+    paths: Option<&[String]>,
+    reverse: bool,
+) -> Result<(), String> {
+    let TurnState { root, base, head } = *turn;
     check_rev(base)?;
     check_rev(head)?;
     if paths.is_some_and(<[String]>::is_empty) {
@@ -1403,6 +1540,9 @@ fn apply_in(
     let apply = || {
         let mut cmd = git.cmd(Some(&src.top));
         cmd.env_remove("GIT_LFS_SKIP_SMUDGE").arg("apply");
+        if reverse {
+            cmd.arg("-R");
+        }
         cmd
     };
     // 인덱스는 건드리지 않는다 (--index·--3way 없이 작업 트리에만).
@@ -1410,6 +1550,13 @@ fn apply_in(
         apply().args(["--check", "--whitespace=nowarn", "-"]),
         &patch.stdout,
     )?;
+    if reverse && !check.status.success() {
+        return Err(trf!(
+            "적용한 뒤 같은 곳이 바뀌었거나, 같은 파일에 다른 답의 변경을 나중에 적용했을 수 있습니다 (나중에 적용한 것부터 되돌리세요). 원래 폴더는 그대로입니다. ({})",
+            "the same places may have been edited after applying, or another answer's change to the same file was applied later (undo the later one first). The original folder is unchanged. ({})",
+            first_error(&check.stderr)
+        ));
+    }
     // 원래 폴더가 그 사이 바뀐 경우 말고도 여기서 걸린다:
     // - 같은 에이전트의 앞 턴 변경을 (일부) 적용하지 않은 채 뒤 턴의 같은 파일을 적용할 때 — 뒤 턴의 패치는 앞 턴이
     //   바꾼 내용 위에서 만든 것이다.
@@ -1423,6 +1570,13 @@ fn apply_in(
         ));
     }
     let done = piped(apply().args(["--whitespace=nowarn", "-"]), &patch.stdout)?;
+    if reverse && !done.status.success() {
+        return Err(trf!(
+            "원래 폴더의 파일을 쓰지 못했습니다: {}",
+            "couldn't write to the original folder: {}",
+            first_error(&done.stderr)
+        ));
+    }
     if !done.status.success() {
         return Err(trf!(
             "원래 폴더에 적용하지 못했습니다: {}",
@@ -1829,6 +1983,71 @@ pub async fn workspace_apply(
     .await
 }
 
+/// `workspace_apply` 로 적용한 변경을 원본 폴더의 작업 트리에서 걷어낸다 (인덱스·커밋은 그대로).
+/// `paths` 의 뜻은 `workspace_apply` 와 같다. 하나라도 걷어낼 수 없으면 아무것도 바꾸지 않는다.
+#[tauri::command]
+pub async fn workspace_unapply(
+    app: AppHandle,
+    source: String,
+    root: String,
+    base: String,
+    head: String,
+    paths: Option<Vec<String>>,
+) -> Result<(), String> {
+    let (worktrees, no_hooks) = app_dirs(&app)?;
+    let home = app.path().home_dir().ok();
+    blocking(move || {
+        let root = checked_root(&worktrees, &root)?;
+        let git = Git::find(home.as_deref(), &no_hooks)?;
+        unapply_in(
+            &git,
+            Path::new(&source),
+            &root,
+            &base,
+            &head,
+            paths.as_deref(),
+        )
+    })
+    .await
+}
+
+/// `workspace_compare` 의 한쪽 — 한 에이전트의 한 턴.
+#[derive(Debug, Deserialize)]
+pub struct CompareSide {
+    root: String,
+    base: String,
+    head: String,
+}
+
+/// 같은 파일을 두 에이전트가 어떻게 남겼는지의 차이 (`left` → `right`, 1 MiB 까지).
+#[tauri::command]
+pub async fn workspace_compare(
+    app: AppHandle,
+    left: CompareSide,
+    right: CompareSide,
+    path: String,
+) -> Result<WorkspaceCompare, String> {
+    let (worktrees, no_hooks) = app_dirs(&app)?;
+    let home = app.path().home_dir().ok();
+    blocking(move || {
+        let left_root = checked_root(&worktrees, &left.root)?;
+        let right_root = checked_root(&worktrees, &right.root)?;
+        let git = Git::find(home.as_deref(), &no_hooks)?;
+        let left = TurnState {
+            root: &left_root,
+            base: &left.base,
+            head: &left.head,
+        };
+        let right = TurnState {
+            root: &right_root,
+            base: &right.base,
+            head: &right.head,
+        };
+        compare_in(&git, &left, &right, &path)
+    })
+    .await
+}
+
 /// 대화의 모든 사본을 원본 폴더의 지금 상태로 되돌린다. 맞춘 사본 수와 옮기지 않은 큰 새 파일을 돌려준다.
 #[tauri::command]
 pub async fn workspace_sync(
@@ -1976,6 +2195,7 @@ mod tests {
             status,
             added,
             removed,
+            blob: None,
         };
         assert_eq!(
             files,
@@ -2150,6 +2370,178 @@ mod tests {
         // 바뀐 것이 없는 구간은 그냥 성공
         apply_in(&g, &repo, &root, &change.head, &change.head, None).unwrap();
         cleanup(&g, &base, &["chat-capture"], &tmp);
+    }
+
+    /// 적용한 것을 걷어내면 수정·추가·삭제·이름 바꿈·바이너리가 모두 적용 전 그대로이고, 다시 적용할 수도 있다.
+    #[test]
+    fn unapply_restores_the_original_folder() {
+        unapply_round_trip("unapply", false);
+    }
+
+    /// Windows 처럼 작업 트리의 줄 끝이 CRLF 인 저장소(autocrlf)에서도 줄 끝까지 그대로 돌아온다.
+    #[test]
+    fn unapply_restores_crlf_files() {
+        unapply_round_trip("unapply-crlf", true);
+    }
+
+    fn unapply_round_trip(name: &str, crlf: bool) {
+        let g = git();
+        let (tmp, repo, base) = fixture(name);
+        if crlf {
+            sh(&repo, &["config", "core.autocrlf", "true"]);
+            for f in ["a.txt", "untracked.txt", "staged.txt", "sub/s.txt"] {
+                let text = read(repo.join(f)).replace('\n', "\r\n");
+                fs::write(repo.join(f), text).unwrap();
+            }
+        }
+        fs::write(repo.join("crlf.txt"), "x\r\ny\r\n").unwrap();
+        fs::write(repo.join("bin.dat"), [0u8, 1, 2]).unwrap();
+        let info = prepare_in(&g, &base, &repo, "chat-unapply", "claude").unwrap();
+        let root = PathBuf::from(&info.root);
+        fs::write(root.join("a.txt"), "one\nTWO\nthree\nfour\n").unwrap();
+        fs::write(root.join("crlf.txt"), "x\r\nz\r\n").unwrap();
+        fs::write(root.join("bin.dat"), [0u8, 9, 9, 9]).unwrap();
+        fs::remove_file(root.join("untracked.txt")).unwrap();
+        fs::create_dir_all(root.join("새 폴더")).unwrap();
+        fs::write(root.join("새 폴더/공백 이름.txt"), "새 파일\n").unwrap();
+        fs::create_dir_all(root.join("moved")).unwrap();
+        fs::rename(root.join("sub/s.txt"), root.join("moved/s.txt")).unwrap();
+        let turn = capture_in(&g, &root, &info.head).unwrap();
+
+        let files = [
+            "a.txt",
+            "crlf.txt",
+            "bin.dat",
+            "untracked.txt",
+            "staged.txt",
+            "sub/s.txt",
+            "debug.log",
+        ];
+        let state = || files.map(|f| fs::read(repo.join(f)).unwrap());
+        let before = (state(), sh(&repo, &["status", "--porcelain"]));
+        for _ in 0..2 {
+            apply_in(&g, &repo, &root, &info.head, &turn.head, None).unwrap();
+            assert_eq!(read(repo.join("crlf.txt")), "x\r\nz\r\n");
+            unapply_in(&g, &repo, &root, &info.head, &turn.head, None).unwrap();
+            assert_eq!((state(), sh(&repo, &["status", "--porcelain"])), before);
+            assert!(!repo.join("새 폴더").exists());
+            assert!(!repo.join("moved").exists());
+        }
+        // 적용하지 않은 것을 걷어내려 하면 거절하고 그대로 둔다
+        assert!(unapply_in(&g, &repo, &root, &info.head, &turn.head, None).is_err());
+        assert_eq!(state(), before.0);
+        cleanup(&g, &base, &["chat-unapply"], &tmp);
+    }
+
+    /// 적용한 뒤 사용자가 고친 것은 지우지 않는다: 다른 곳이면 남기고, 같은 곳이면 아무 파일도 바꾸지 않고 거절한다.
+    #[test]
+    fn unapply_keeps_what_the_user_edited() {
+        let g = git();
+        let (tmp, repo, base) = fixture("unapply-edited");
+        let lines: Vec<String> = (1..=30).map(|n| format!("line {n}\n")).collect();
+        fs::write(repo.join("long.txt"), lines.concat()).unwrap();
+        let info = prepare_in(&g, &base, &repo, "chat-unapplyed", "claude").unwrap();
+        let root = PathBuf::from(&info.root);
+        let agent = lines.concat().replace("line 20\n", "agent 20\n");
+        fs::write(root.join("long.txt"), &agent).unwrap();
+        fs::write(root.join("a.txt"), "one\nTWO\nagent\n").unwrap();
+        fs::write(root.join("new.txt"), "agent\n").unwrap();
+        let turn = capture_in(&g, &root, &info.head).unwrap();
+        let unapply = |paths: Option<&[&str]>| {
+            let paths: Option<Vec<String>> =
+                paths.map(|p| p.iter().map(|p| p.to_string()).collect());
+            unapply_in(&g, &repo, &root, &info.head, &turn.head, paths.as_deref())
+        };
+        apply_in(&g, &repo, &root, &info.head, &turn.head, None).unwrap();
+
+        // 다른 곳(줄이 밀리게 앞에 끼워 넣음)·같은 곳·새 파일을 사용자가 고쳤다
+        fs::write(repo.join("long.txt"), format!("mine\n{agent}")).unwrap();
+        fs::write(repo.join("a.txt"), "one\nTWO\nmine\n").unwrap();
+        fs::write(repo.join("new.txt"), "agent\nmine\n").unwrap();
+        let err = unapply(None).unwrap_err();
+        assert!(
+            err.contains("a.txt") || err.contains("new.txt"),
+            "막은 파일을 알린다: {err}"
+        );
+        assert!(unapply(Some(&["new.txt"])).is_err());
+        assert_eq!(read(repo.join("long.txt")), format!("mine\n{agent}"));
+        assert_eq!(read(repo.join("a.txt")), "one\nTWO\nmine\n");
+        assert_eq!(read(repo.join("new.txt")), "agent\nmine\n");
+
+        // 막히지 않은 파일은 골라서 되돌린다. 빈 목록은 아무것도 하지 않고, 목록에 없는 경로는 거절한다
+        unapply(Some(&[])).unwrap();
+        assert!(unapply(Some(&["nope.txt"])).is_err());
+        unapply(Some(&["long.txt"])).unwrap();
+        assert_eq!(
+            read(repo.join("long.txt")),
+            format!("mine\n{}", lines.concat())
+        );
+        assert_eq!(read(repo.join("a.txt")), "one\nTWO\nmine\n");
+        cleanup(&g, &base, &["chat-unapplyed"], &tmp);
+    }
+
+    /// 두 에이전트의 결과 견주기: 같은 결과면 blob 이 같고, 차이는 고른 파일의 것만 담긴다.
+    #[test]
+    fn two_agents_results_are_compared() {
+        let g = git();
+        let (tmp, repo, base) = fixture("compare");
+        let turn = |agent: &str, a: &str| {
+            let info = prepare_in(&g, &base, &repo, "chat-compare", agent).unwrap();
+            let root = PathBuf::from(&info.root);
+            fs::write(root.join("a.txt"), a).unwrap();
+            fs::write(root.join("same.txt"), "same\n").unwrap();
+            fs::write(root.join("[ab].txt"), agent).unwrap();
+            fs::rename(root.join("sub/s.txt"), root.join("s2.txt")).unwrap();
+            let _ = fs::remove_file(root.join("untracked.txt"));
+            let change = capture_in(&g, &root, &info.head).unwrap();
+            (root, info.head, change)
+        };
+        let (lr, lb, l) = turn("claude", "one\nTWO\nleft\n");
+        let (rr, rb, r) = turn("codex", "one\nTWO\nright\n");
+        let blob = |c: &WorkspaceChange, p: &str| {
+            c.files
+                .iter()
+                .find(|f| f.path == p)
+                .unwrap_or_else(|| panic!("{p}: {:?}", c.files))
+                .blob
+                .clone()
+        };
+        assert!(blob(&l, "same.txt").is_some());
+        assert_eq!(blob(&l, "same.txt"), blob(&r, "same.txt"));
+        assert_eq!(blob(&l, "s2.txt"), blob(&r, "s2.txt"));
+        assert!(blob(&l, "s2.txt").is_some(), "이름 바꾼 파일은 새 경로로");
+        assert_ne!(blob(&l, "a.txt"), blob(&r, "a.txt"));
+        assert_eq!(blob(&l, "untracked.txt"), None, "지운 파일");
+
+        let state = |root, base, head| TurnState { root, base, head };
+        let left = state(&lr, &lb, &l.head);
+        let right = state(&rr, &rb, &r.head);
+        let diff = compare_in(&g, &left, &right, "a.txt").unwrap();
+        assert!(diff.same_base && !diff.truncated);
+        assert!(diff.text.contains("-left\n+right\n"), "{}", diff.text);
+        assert!(!diff.text.contains("[ab].txt"), "{}", diff.text);
+        assert_eq!(compare_in(&g, &left, &right, "same.txt").unwrap().text, "");
+        // 경로는 글자 그대로 맞춘다
+        assert_eq!(compare_in(&g, &left, &right, ":(glob)*").unwrap().text, "");
+        let brackets = compare_in(&g, &left, &right, "[ab].txt").unwrap().text;
+        assert!(brackets.contains("+codex"), "{brackets}");
+        assert!(!brackets.contains("right"), "{brackets}");
+
+        // 한쪽만 앞 턴을 이어 간 뒤에는 시작한 내용이 다르다고 알린다
+        fs::write(lr.join("a.txt"), "again\n").unwrap();
+        let next = capture_in(&g, &lr, &l.head).unwrap();
+        let later = state(&lr, &l.head, &next.head);
+        assert!(!compare_in(&g, &later, &right, "a.txt").unwrap().same_base);
+        assert!(compare_in(&g, &state(&lr, "HEAD", &l.head), &right, "a.txt").is_err());
+
+        // 다른 저장소의 사본끼리는 견주지 않는다
+        let (tmp2, repo2, base2) = fixture("compare-other");
+        let other = prepare_in(&g, &base2, &repo2, "chat-other", "codex").unwrap();
+        let foreign = PathBuf::from(&other.root);
+        let foreign = state(&foreign, &other.head, &other.head);
+        assert!(compare_in(&g, &left, &foreign, "a.txt").is_err());
+        cleanup(&g, &base2, &["chat-other"], &tmp2);
+        cleanup(&g, &base, &["chat-compare"], &tmp);
     }
 
     /// 바뀐 파일 가운데 고른 것만 원래 폴더에 들어간다 — 나머지는 나중에 따로 적용할 수 있다.
@@ -3643,6 +4035,10 @@ mod tests {
         let turn = capture_in(&g, &root, &info.head).unwrap();
         apply_in(&g, &repo, &root, &info.head, &turn.head, None).unwrap();
         assert_eq!(read(repo.join("y.bin")), "real:1\n");
+        // 되돌릴 때도 포인터가 아니라 실제 내용이 돌아온다
+        unapply_in(&g, &repo, &root, &info.head, &turn.head, None).unwrap();
+        assert_eq!(read(repo.join("x.bin")), "real:1\n");
+        assert!(!repo.join("y.bin").exists());
         cleanup(&g, &base, &["chat-lfs"], &tmp);
     }
 

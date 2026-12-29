@@ -40,12 +40,14 @@ import {
   secretStatus,
   setSecret,
   workspaceApply,
+  workspaceCompare,
   workspaceCapture,
   workspaceDiff,
   workspacePrepare,
   workspaceProbe,
   workspaceRemove,
   workspaceSync,
+  workspaceUnapply,
 } from "./bridge";
 import {
   appliedPaths,
@@ -115,6 +117,7 @@ import {
   type Permission,
   type RunEvent,
   type SecretStatus,
+  type WorkspaceCompare,
   type WorkspaceDiff,
   type WorkspaceInfo,
 } from "./tools";
@@ -473,11 +476,22 @@ interface AppState {
    */
   loadWorkspaceDiff: (agentId: string, turnId: string) => Promise<WorkspaceDiff>;
   /**
+   * 같은 질문(roundId)에서 두 에이전트가 같은 파일(path)을 어떻게 다르게 남겼는지 (left 의 결과 → right 의 결과).
+   * 어느 한쪽이라도 아직 확인 중이거나 확인하지 못했으면 loadWorkspaceDiff 처럼 거절된다.
+   */
+  loadWorkspaceCompare: (roundId: string, left: string, right: string, path: string) => Promise<WorkspaceCompare>;
+  /**
    * 그 턴의 변경을 원래 작업 폴더에 적용한다 (열린 대화의 턴). 결과는 알림으로도 알린다. 적용했으면 true.
    * paths: 적용할 파일 (FileChange.path). 없으면 아직 적용하지 않은 파일 전부. 그 턴의 바뀐 파일이 아닌 경로는 뺀다.
    * 이미 적용한 파일은 다시 적용하지 않는다 — 적용한 파일은 workspace.applied 에 쌓인다.
    */
   applyWorkspace: (agentId: string, turnId: string, paths?: string[]) => Promise<boolean>;
+  /**
+   * 원래 작업 폴더에 적용한 그 턴의 변경을 걷어낸다. 하나라도 걷어낼 수 없으면(적용한 뒤 같은 곳이 바뀜) 아무것도 바꾸지
+   * 않는다. 결과는 알림으로도 알린다. 되돌렸으면 true — 되돌린 파일은 workspace.applied 에서 빠져 다시 적용할 수 있다.
+   * paths: 되돌릴 파일. 없으면 적용한 파일 전부. chatId: 그 턴의 대화 (없으면 열린 대화) — 알림의 "되돌리기"가 쓴다.
+   */
+  undoApply: (agentId: string, turnId: string, paths?: string[], chatId?: string | null) => Promise<boolean>;
   /** 열린 대화의 에이전트 worktree 를 모두 지금 작업 폴더 상태로 맞춘다 (응답 중·테스트 중이면 알리고 하지 않는다). */
   syncWorkspaces: () => Promise<void>;
   /**
@@ -546,8 +560,8 @@ interface AppState {
 
 const anyRunning = (s: Pick<AppState, "conversations">) => Object.values(s.conversations).some((c) => isBusy(c));
 type SetState = (fn: (s: AppState) => Partial<AppState>) => void;
-const toast = (set: SetState, text: string, tone: Toast["tone"]) =>
-  set((s) => ({ toasts: [...s.toasts, { id: newId(), text, tone }] }));
+const toast = (set: SetState, text: string, tone: Toast["tone"], action?: Toast["action"]) =>
+  set((s) => ({ toasts: [...s.toasts, { id: newId(), text, tone, ...(action ? { action } : {}) }] }));
 /**
  * persist 는 상태가 바뀔 때마다(답변 한 줄마다) 저장을 부른다. 저장 대상 조각(설정·프로젝트 등)은
  * 답변이 들어오는 동안 참조가 그대로이므로, 조각 중 하나라도 실제로 바뀌었을 때만 곧바로 쓴다.
@@ -605,7 +619,7 @@ export const RESTORE_POLL_MS = 3000;
 
 // ── 작업 폴더 분리 ─────────────────────────────────────────
 /**
- * 적용 중인 턴 id → 그 턴의 대화 id 와 적용 작업. 단추를 연달아 눌러 같은 변경을 두 번 적용하지 않게 하고, 적용하는
+ * 적용 중이거나 적용을 되돌리는 중인 턴 id → 그 턴의 대화 id 와 적용 작업. 단추를 연달아 눌러 같은 변경을 두 번 적용하지 않게 하고, 적용하는
  * 동안 다른 대화로 옮겨도 그 대화의 메모리 사본을 비우지 않는다 (적용 시각을 담을 곳). 대화를 지울 때도 기다린다.
  */
 const applying = new Map<string, { chatId: string; job: Promise<unknown> }>();
@@ -2502,6 +2516,16 @@ export const useApp = create<AppState>()(
           return workspaceDiff(ws.root, ws.base, ws.head);
         },
 
+        loadWorkspaceCompare: async (roundId, left, right, path) => {
+          const side = (agentId: string) => {
+            const ws = roundTurn(get().conversations[agentId], roundId)?.workspace;
+            if (ws?.pending) throw new Error(tr("store.wsPending"));
+            if (!ws?.head) throw new Error(ws?.error ?? tr("store.wsNothing"));
+            return { root: ws.root, base: ws.base, head: ws.head };
+          };
+          return workspaceCompare(side(left), side(right), path);
+        },
+
         applyWorkspace: async (agentId, turnId, paths) => {
           const s = get();
           const chatId = s.activeChat;
@@ -2551,7 +2575,51 @@ export const useApp = create<AppState>()(
             }),
           );
           if (chatId) void persistChat(chatId);
-          toast(set, tn("store.wsApplied", todo.length, { name }), "ok");
+          toast(set, tn("store.wsApplied", todo.length, { name }), "ok", {
+            label: tr("common.undo"),
+            run: () => void get().undoApply(agentId, turnId, todo, chatId),
+          });
+          return true;
+        },
+
+        undoApply: async (agentId, turnId, paths, chat) => {
+          const s = get();
+          const chatId = chat === undefined ? s.activeChat : chat;
+          // 알림을 띄운 뒤 다른 대화로 옮겼어도 그 대화가 메모리에 있으면 거기 담는다.
+          const convs = chatId === s.activeChat ? s.conversations : s.stash[chatId ?? ""]?.conversations;
+          const ws = convs && convOf(convs, agentId).turns.find((t) => t.id === turnId)?.workspace;
+          if (!ws) {
+            toast(set, tr("store.wsUndoClosed"), "danger");
+            return false;
+          }
+          if (applying.has(turnId)) return false;
+          const done = appliedPaths(ws);
+          const todo = paths === undefined ? done : done.filter((x) => paths.includes(x));
+          if (!ws.head || !todo.length) return false;
+          const name = findAgent(s.settings.custom, agentId)?.name ?? agentId;
+          // 턴의 변경 전체를 되돌리면 경로를 넘기지 않는다 (applyWorkspace 와 같음).
+          const whole = todo.length === ws.files?.length;
+          const job = workspaceUnapply(ws.source, ws.root, ws.base, ws.head, ...(whole ? [] : [todo]));
+          applying.set(turnId, { chatId: chatId ?? "", job });
+          try {
+            await job;
+          } catch (err) {
+            toast(set, tr("store.wsUndoFailed", { error: untag(String(err)) }), "danger");
+            return false;
+          } finally {
+            applying.delete(turnId);
+          }
+          patchChat(chatId, (all) =>
+            updateTurn(all, agentId, turnId, (t) => {
+              if (!t.workspace) return t;
+              const applied = appliedPaths(t.workspace).filter((x) => !todo.includes(x));
+              const { appliedAt, ...rest } = t.workspace;
+              // 빈 목록도 남긴다 — applied 가 없으면 적용 시각만 있는 예전 기록으로 읽힐 수 있다.
+              return { ...t, workspace: { ...rest, ...(applied.length && appliedAt ? { appliedAt } : {}), applied } };
+            }),
+          );
+          if (chatId) void persistChat(chatId);
+          toast(set, tn("store.wsUndone", todo.length, { name }), "ok");
           return true;
         },
 

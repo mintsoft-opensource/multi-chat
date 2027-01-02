@@ -50,6 +50,19 @@ type AppState = ReturnType<typeof useApp.getState>;
 /** 화면만 아는 상태: 지금 도는 테스트를 누른 시각(차례를 기다리는 칸을 가린다), 출력을 펼친 턴. */
 const useTestUi = create<{ runs: Record<string, number>; open: string[] }>(() => ({ runs: {}, open: [] }));
 
+// 저절로 시작한 테스트(프로젝트의 autoTest)는 누른 적이 없다 — 스토어의 목록에 오를 때 시작 시각을 적어, 차례를 기다리는 칸이
+// 똑같이 보이게 한다.
+useApp.subscribe((s, prev) => {
+  if (s.testing === prev.testing) return;
+  const { runs } = useTestUi.getState();
+  const fresh = s.testing.filter((id) => !prev.testing.includes(id) && !(id in runs));
+  const gone = prev.testing.filter((id) => !s.testing.includes(id) && id in runs);
+  if (!fresh.length && !gone.length) return;
+  const next = Object.fromEntries(Object.entries(runs).filter(([id]) => !gone.includes(id)));
+  for (const id of fresh) next[id] = Date.now();
+  useTestUi.setState({ runs: next });
+});
+
 /**
  * "테스트 실행" — 프로젝트에 테스트 명령이 없으면 테스트 설정을 연다. 못 돌리는 다른 이유는 스토어가 알림으로 알린다.
  * 다 끝날 때까지(또는 거절될 때까지) 기다린다.

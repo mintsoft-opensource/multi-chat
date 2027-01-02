@@ -518,4 +518,49 @@ describe("코드 변경도 함께 검토한다", () => {
     expect(sent.match(/<changes /g)).toHaveLength(2);
     expect(sent).toMatch(/줄 생략/);
   });
+
+  const tested = (over: Partial<NonNullable<Turn["test"]>> = {}): NonNullable<Turn["test"]> => ({
+    command: "npm test",
+    status: "failed",
+    exitCode: 1,
+    output: ["[multi-chat] 앱 알림", "× cart.test.ts", "expected 0 to be 1"],
+    startedAt: 1e9,
+    endedAt: 1e9 + 5,
+    ...over,
+  });
+
+  it("테스트 결과도 보낸다 — 실패면 출력까지, 통과면 결과만. 자기 결과는 세션이 모르니 따로 붙인다", async () => {
+    setup(
+      { workspace: ws("c6"), test: tested({ status: "passed", exitCode: 0, output: ["모두 통과한 출력"] }) },
+      { workspace: ws("x6"), test: tested() },
+    );
+    expect(await st().crossReview("r1")).toBe(true);
+    await settle();
+    const toClaude = sentTo("claude")!;
+    expect(toClaude).toContain('<tests agent="Codex">\n$ npm test\nFAILED (exit code 1)\n\n× cart.test.ts\nexpected 0 to be 1\n</tests>');
+    expect(toClaude).toContain('<tests agent="Claude Code (you)">\n$ npm test\nPASSED\n</tests>');
+    expect(toClaude).not.toContain("앱 알림");
+    expect(toClaude).not.toContain("모두 통과한 출력");
+  });
+
+  it("세션 없이 보내면 자기 결과는 자기 답 아래에 한 번만 붙는다", async () => {
+    setup({ workspace: ws("c7"), test: tested() }, { workspace: ws("x7") }, false);
+    expect(await st().synthesize("claude", "r1", ["claude", "codex"])).toBe(true);
+    await settle();
+    expect(sentTo("claude")!.match(/<tests agent=/g)).toHaveLength(1);
+    expect(sentTo("claude")).toContain('<tests agent="Claude Code">');
+  });
+
+  it("끝나지 않은 테스트와, 그 답 뒤에 코드가 더 바뀐 다음 돌린 테스트는 보내지 않는다", async () => {
+    setup({ workspace: ws("c8"), test: tested({ status: "cancelled" }) }, { workspace: ws("x8"), test: tested() });
+    useApp.setState((s) => {
+      const codex = s.conversations.codex;
+      const later = { ...codex.turns[0], id: "later", roundId: undefined, startedAt: 1e9 - 1, test: undefined };
+      return { conversations: { ...s.conversations, codex: { ...codex, turns: [...codex.turns, later] } } };
+    });
+    expect(await st().crossReview("r1")).toBe(true);
+    await settle();
+    expect(sentTo("claude")).not.toContain("<tests");
+    expect(sentTo("codex")).not.toContain("<tests");
+  });
 });

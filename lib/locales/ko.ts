@@ -101,11 +101,16 @@ export const ko = {
     "4. 코드 변경은 차이를 직접 읽고 검토합니다. 버그, 빠진 경우, 필요 없는 변경을 파일과 함께 짚고, 어느 에이전트의 변경을 적용하는 것이 좋은지와 그 전에 고칠 곳을 적습니다.",
   "synth.changesNote":
     "파일을 고친 에이전트는 답변 아래 <changes> 에 바뀐 파일과 차이(git diff)가 있습니다. 에이전트마다 따로 된 작업 폴더에서 고쳤으니, 다른 에이전트의 변경은 지금 폴더에서 찾지 말고 이 차이로 판단하세요.",
+  "synth.testsNote":
+    "<tests> 는 그 에이전트의 변경에 프로젝트 테스트를 돌린 결과입니다. 실패했으면 까닭을 차이에서 찾아 설명하세요. 통과했어도 테스트가 보지 않는 경우가 있을 수 있으니 차이를 그대로 검토하세요.",
+  "synth.clippedOutput": "…(앞의 출력 {n}줄 생략)",
   "synth.clippedLines": "…(이 파일의 차이 {n}줄 생략)",
   "synth.moreFiles": "…(파일 {n}개 더 있음)",
   "synth.moreDiffs": "…(나머지 파일 {n}개의 차이 생략)",
   "synth.noDiff": "(차이를 읽지 못해 파일 목록만 보냅니다)",
   "synth.withChanges": "에이전트가 바꾼 코드의 차이도 함께 보냅니다.",
+  "synth.withChangesTests": "에이전트가 바꾼 코드의 차이와 테스트 결과도 함께 보냅니다.",
+  "synth.testsPending": "테스트가 아직 돌고 있습니다. 끝난 뒤에 보내면 결과도 함께 보냅니다.",
   "synth.preparing": "변경 읽는 중…",
   "synth.labelOwn": "합쳐 정리하기: 내 답변과 {names} 답변 비교",
   "synth.labelAll": "합쳐 정리하기: {names} 답변 비교",
@@ -920,6 +925,10 @@ export const ko = {
   "tests.commandPh": "예: npm test",
   "tests.commandHint":
     "질문 띠의 ‘테스트 실행’이 에이전트 작업 폴더마다 이 명령을 차례로 실행해, 누구의 변경이 테스트를 통과하는지 나란히 보여 줍니다. 명령은 에이전트 작업 폴더 안의 원래 폴더 자리에서 돕니다. Windows 에서는 cmd.exe 로 실행합니다 (&& 는 되고 PowerShell 문법은 안 됩니다).",
+  "tests.auto": "답이 끝나면 자동으로 테스트",
+  "tests.autoHint":
+    "에이전트가 모두 답하고 바뀐 파일이 있으면 바로 돌립니다. 에이전트가 바꾼 코드가 확인 없이 이 컴퓨터에서 실행되니, 믿을 수 있는 프로젝트에서만 켜세요.",
+  "tests.autoNeedsCommand": "테스트 명령을 넣으면 켤 수 있습니다.",
   "tests.commandNeeded": "테스트 명령을 넣은 뒤 ‘테스트 실행’을 다시 누르세요.",
   "tests.linkDirs": "연결할 폴더",
   "tests.linkDirsPh": "연결하지 않음",

@@ -574,3 +574,91 @@ describe("setProjectTesting", () => {
     expect(st().projects).toHaveLength(1);
   });
 });
+
+describe("autoTest — 답이 끝나면 저절로 테스트", () => {
+  beforeEach(() => project({ autoTest: true }));
+  const finishTests = async () => {
+    for (let i = 0; i < 2; i++) {
+      end(i, i);
+      await settle();
+    }
+  };
+
+  it("꺼져 있으면(기본) 돌리지 않고, 켜고 끄는 설정은 프로젝트에 남는다", async () => {
+    st().setProjectTesting("p", { autoTest: false });
+    expect(st().projects[0]).not.toHaveProperty("autoTest");
+    await answered();
+    expect(bridge.workspaceTest).not.toHaveBeenCalled();
+    st().setProjectTesting("p", { autoTest: true });
+    st().setProjectTesting("p", { testCommand: "pnpm test" }); // 다른 칸을 고쳐도 그대로
+    expect(st().projects[0]).toMatchObject({ autoTest: true, testCommand: "pnpm test" });
+  });
+
+  it("답이 모두 끝나고 바뀐 내용을 확인한 뒤 한 번, 에이전트마다 차례로 돌린다", async () => {
+    const roundId = await answered();
+    expect(st().testing).toEqual([roundId]);
+    await finishTests();
+    expect(bridge.workspaceTest).toHaveBeenCalledTimes(2);
+    expect(turnOf("claude", roundId).test?.status).toBe("passed");
+    expect(turnOf("codex", roundId).test?.status).toBe("failed");
+    expect(st().testing).toEqual([]);
+  });
+
+  it("아직 답하는 에이전트가 있으면 기다린다", async () => {
+    ctl.hold = true;
+    st().broadcast("고쳐 줘");
+    await settle();
+    ctl.runs[0].emit({ event: "exit", data: { code: 0, cancelled: false } });
+    await settle();
+    expect(bridge.workspaceTest).not.toHaveBeenCalled();
+    ctl.runs[1].emit({ event: "exit", data: { code: 0, cancelled: false } });
+    await settle();
+    expect(bridge.workspaceTest).toHaveBeenCalledTimes(1);
+    await finishTests();
+  });
+
+  it("바뀐 파일이 없거나, 모두 중지했거나, 테스트 명령이 없으면 돌리지 않는다", async () => {
+    bridge.workspaceCapture.mockResolvedValueOnce({ head: "h", files: [] }).mockResolvedValueOnce({ head: "h", files: [] });
+    await answered();
+    expect(bridge.workspaceTest).not.toHaveBeenCalled();
+    ctl.hold = true;
+    st().broadcast("또");
+    await settle();
+    for (const r of ctl.runs.slice(-2)) r.emit({ event: "exit", data: { code: null, cancelled: true } });
+    await settle();
+    expect(bridge.workspaceTest).not.toHaveBeenCalled();
+    ctl.hold = false;
+    project({ autoTest: true, testCommand: undefined });
+    await answered();
+    expect(bridge.workspaceTest).not.toHaveBeenCalled();
+    expect(st().toasts).toEqual([]);
+  });
+
+  it("다른 대화를 보는 동안 끝나도 그 대화에서 돌리고 결과를 저장한다", async () => {
+    ctl.hold = true;
+    st().broadcast("고쳐 줘");
+    await settle();
+    const chatId = st().activeChat!;
+    const roundId = st().rounds[0].id;
+    st().newChat();
+    for (const r of ctl.runs) r.emit({ event: "exit", data: { code: 0, cancelled: false } });
+    await settle();
+    expect(st().testing).toEqual([roundId]);
+    await finishTests();
+    expect(disk.get(chatId)).toContain('"status":"passed"');
+    expect(st().stash[chatId]).toBeUndefined(); // 끝났으면 메모리 사본을 비운다
+    st().openChat(chatId);
+    await settle();
+    expect(turnOf("codex", roundId).test?.status).toBe("failed");
+  });
+
+  it("답 하나를 다시 시도하면 끝난 뒤 다시 돌린다", async () => {
+    const roundId = await answered();
+    await finishTests();
+    st().retry("codex");
+    await settle();
+    expect(st().testing).toEqual([roundId]);
+    expect(bridge.workspaceTest).toHaveBeenCalledTimes(3);
+    st().stopTests(roundId);
+  });
+});

@@ -21,6 +21,8 @@ export interface Project {
   isolateUnavailable?: boolean;
   /** 에이전트별 테스트 비교에 쓸 테스트 명령 (예: npm test). 없으면 테스트 단추가 이 칸을 연다. */
   testCommand?: string;
+  /** 켜면 질문의 답이 모두 끝날 때마다 (바뀐 파일이 있으면) 테스트 명령을 저절로 돌린다. */
+  autoTest?: boolean;
   /**
    * 에이전트 작업 폴더에 원래 폴더의 것을 연결할 설치 폴더 (원래 폴더 기준 상대 경로 — 모노레포 하위 패키지면
    * `../../node_modules` 처럼 저장소 안에서 위로). 없으면 DEFAULT_LINK_DIRS, 빈 목록이면 아무것도 연결하지 않는다.

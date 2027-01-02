@@ -184,11 +184,14 @@ export function Switch({
   onChange,
   label,
   disabled,
+  describedBy,
 }: {
   checked: boolean;
   onChange: (v: boolean) => void;
   label: string;
   disabled?: boolean;
+  /** 설명 글의 id (aria-describedby). */
+  describedBy?: string;
 }) {
   return (
     <button
@@ -196,6 +199,7 @@ export function Switch({
       role="switch"
       aria-checked={checked}
       aria-label={label}
+      aria-describedby={describedBy}
       title={label}
       disabled={disabled}
       onClick={() => onChange(!checked)}

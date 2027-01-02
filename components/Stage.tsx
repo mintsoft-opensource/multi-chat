@@ -20,7 +20,7 @@ import { rich, tn, useT, type MessageKey } from "@/lib/i18n";
 import { MIN_ROW, gridColumns } from "@/lib/layout";
 import { samePath } from "@/lib/projects";
 import { finishedIds, laneGeometry, roundTurn, type Race } from "@/lib/race";
-import { convOf, isBusy, reviewCandidates, testTargets, useAgent, useAgents, useApp } from "@/lib/store";
+import { convOf, isBusy, reviewCandidates, roundTesting, testTargets, turnTests, useAgent, useAgents, useApp } from "@/lib/store";
 import { fmtSec } from "@/lib/useNow";
 import { AgentPanel } from "./AgentPanel";
 import { SentAttachments } from "./Attachments";
@@ -343,9 +343,23 @@ function FinishBars({ race, now }: { race: Race; now: number }) {
   );
 }
 
-/** 이 에이전트들 가운데 그 질문에서 코드를 바꾼 것이 있는지 — 있으면 합치기·검토에 차이도 함께 간다. */
-const useSendsChanges = (roundId: string, ids: string[]) =>
-  useApp((s) => ids.some((id) => changeState(roundTurn(s.conversations[id], roundId)) === "changed"));
+/**
+ * 합치기·검토에 답변 글 말고 무엇이 함께 가는지 적은 글 — 이 에이전트들이 그 질문에서 바꾼 코드의 차이와, 있으면 그 테스트
+ * 결과. 테스트가 도는 중이면 지금 보내면 결과가 빠진다고 덧붙인다. 바꾼 것이 없으면 빈 글.
+ */
+function useSendsNote(roundId: string, ids: string[]): string {
+  const t = useT();
+  const key = useApp((s): MessageKey | null => {
+    if (!ids.some((id) => changeState(roundTurn(s.conversations[id], roundId)) === "changed")) return null;
+    const tested = ids.some((id) => {
+      const turn = roundTurn(s.conversations[id], roundId);
+      return !!turn && !!turnTests(s.conversations[id], turn);
+    });
+    return tested ? "synth.withChangesTests" : "synth.withChanges";
+  });
+  const testing = useApp((s) => roundTesting(s, roundId));
+  return key ? ` ${t(key)}${testing ? ` ${t("synth.testsPending")}` : ""}` : "";
+}
 
 /** "합쳐 정리하기" — 끝난 답변들을 한 에이전트에게 보내 비교·정리를 맡긴다. 맡길 에이전트를 고르는 메뉴. */
 function SynthMenu({
@@ -367,7 +381,7 @@ function SynthMenu({
   const trigger = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
   const conversations = useApp((s) => s.conversations);
-  const sendsChanges = useSendsChanges(roundId, finished);
+  const sendsNote = useSendsNote(roundId, finished);
   // 바뀐 코드를 읽어 보내는 동안 다시 누르지 못하게.
   const [sending, setSending] = useState(false);
   // 열면 고를 수 있는 첫 항목으로 포커스를 옮긴다 (메뉴 안은 방향키로 다닌다).
@@ -425,7 +439,7 @@ function SynthMenu({
         >
           <p className="px-2.5 pt-2 pb-2 text-xs leading-[18px] break-keep text-fg-3">
             {tn("stage.mergeDesc", finished.length)}
-            {sendsChanges && ` ${t("synth.withChanges")}`}
+            {sendsNote}
           </p>
           <p className="px-2.5 pb-1 text-xs font-medium text-fg-2">{t("stage.mergeTo")}</p>
           {visible.map((a) => {
@@ -475,7 +489,7 @@ function ReviewMenu({ roundId, describedBy }: { roundId: string; describedBy?: s
   const panel = useRef<HTMLDivElement>(null);
   const ready = candidates.length >= 2;
   const picked = candidates.filter((id) => !excluded.includes(id));
-  const sendsChanges = useSendsChanges(roundId, picked);
+  const sendsNote = useSendsNote(roundId, picked);
   const [sending, setSending] = useState(false);
   useEffect(() => {
     if (open) panel.current?.querySelector<HTMLButtonElement>('[role="checkbox"]')?.focus();
@@ -532,7 +546,7 @@ function ReviewMenu({ roundId, describedBy }: { roundId: string; describedBy?: s
         >
           <p className="px-2.5 pt-2 pb-2.5 text-xs leading-[18px] break-keep text-fg-3">
             {t("review.desc", { n: nextSeq })}
-            {sendsChanges && ` ${t("synth.withChanges")}`}
+            {sendsNote}
           </p>
           <p id={`${roundId}-reviewers`} className="px-2.5 pb-1 text-xs font-medium text-fg-2">
             {t("review.participants")}

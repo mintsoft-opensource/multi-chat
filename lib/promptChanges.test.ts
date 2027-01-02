@@ -75,7 +75,7 @@ describe("프롬프트에 넣는 코드 변경", () => {
 
   it("길이 제한이 있으면 답변과 변경의 합이 65% 를 넘지 않는다", () => {
     for (const limit of [7000, 120_000]) {
-      const b = synthesisBudget(limit, true);
+      const b = synthesisBudget(limit, { changes: true });
       expect(b.totalMax! + b.changesMax!).toBeLessThanOrEqual(Math.floor(limit * 0.65));
       expect(b.totalMax).toBeGreaterThan(0);
     }

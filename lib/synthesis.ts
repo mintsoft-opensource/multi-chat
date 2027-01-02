@@ -11,6 +11,7 @@ import {
   shareBudget,
   type PromptChanges,
 } from "./promptChanges";
+import { formatTests, TESTS_AGENT_MAX, testsLength, TESTS_TOTAL_MAX, type PromptTests } from "./promptTests";
 import { safeSlice } from "./text";
 
 export interface SynthesisSource {
@@ -19,6 +20,8 @@ export interface SynthesisSource {
   text: string;
   /** 그 답을 내며 바꾼 코드 (작업 폴더 분리로 실행했고 바뀐 파일이 있을 때만). */
   changes?: PromptChanges;
+  /** 그 변경에 프로젝트의 테스트를 돌린 결과 (통과·실패로 끝났을 때만). */
+  tests?: PromptTests;
 }
 
 /** 답변 하나에서 보내는 최대 글자 수. */
@@ -55,11 +58,17 @@ export interface AnswersPromptInput {
    * 있으면 includeOwn 보다 앞선다.
    */
   own?: SynthesisSource;
+  /**
+   * 자기 답은 세션에 있을 때(own 없이) 그 변경의 테스트 결과 — 테스트는 앱이 돌려서 그 에이전트는 결과를 모른다.
+   */
+  ownTests?: { name: string; tests: PromptTests };
   answerMax?: number;
   totalMax?: number;
   questionMax?: number;
   /** 코드 변경을 모두 합쳐 보내는 최대 글자 수. */
   changesMax?: number;
+  /** 실패한 테스트의 출력을 모두 합쳐 보내는 최대 글자 수. */
+  testsMax?: number;
 }
 
 const withOwn = (input: AnswersPromptInput) => (input.own ? [input.own, ...input.answers] : input.answers);
@@ -69,6 +78,9 @@ const changesStep = (input: AnswersPromptInput) =>
   withOwn(input).some((a) => a.changes) ? [tr("synth.stepChanges")] : [];
 const changesNote = (input: AnswersPromptInput) =>
   withOwn(input).some((a) => a.changes) ? [tr("synth.changesNote"), ""] : [];
+const ownTestsOf = (input: AnswersPromptInput) => (input.own ? undefined : input.ownTests);
+const testsNote = (input: AnswersPromptInput) =>
+  ownTestsOf(input) || withOwn(input).some((a) => a.tests) ? [tr("synth.testsNote"), ""] : [];
 
 /** 질문 블록과 (자기 답변이 있으면 맨 앞에 둔) 답변 블록들 — 답변은 몫 나누기로 자른다. */
 function questionAndAnswers(input: AnswersPromptInput): string[] {
@@ -83,12 +95,24 @@ function questionAndAnswers(input: AnswersPromptInput): string[] {
     CHANGES_AGENT_MAX,
     input.changesMax ?? CHANGES_TOTAL_MAX,
   );
+  const mine = ownTestsOf(input);
+  const testBudgets = shareBudget(
+    [...answers, mine].map((a) => (a?.tests ? testsLength(a.tests) : 0)),
+    TESTS_AGENT_MAX,
+    input.testsMax ?? TESTS_TOTAL_MAX,
+  );
   const blocks = answers.map((a, i) => {
     const name = attr(a.name);
-    const answer = `<answer agent="${name}">\n${clipText(a.text, budgets[i])}\n</answer>`;
-    if (!a.changes) return answer;
-    return `${answer}\n<changes agent="${name}">\n${formatChanges(a.changes, changeBudgets[i])}\n</changes>`;
+    const parts = [`<answer agent="${name}">\n${clipText(a.text, budgets[i])}\n</answer>`];
+    if (a.changes)
+      parts.push(`<changes agent="${name}">\n${formatChanges(a.changes, changeBudgets[i])}\n</changes>`);
+    if (a.tests) parts.push(`<tests agent="${name}">\n${formatTests(a.tests, testBudgets[i])}\n</tests>`);
+    return parts.join("\n");
   });
+  if (mine)
+    blocks.unshift(
+      `<tests agent="${attr(mine.name)} (you)">\n${formatTests(mine.tests, testBudgets[answers.length])}\n</tests>`,
+    );
   return [
     `<question>\n${clipText(input.question, input.questionMax ?? SYNTH_QUESTION_MAX)}\n</question>`,
     "",
@@ -110,6 +134,7 @@ export function buildSynthesisPrompt(input: AnswersPromptInput): string {
     tr("synth.rules"),
     "",
     ...changesNote(input),
+    ...testsNote(input),
     ...questionAndAnswers(input),
   ].join("\n");
 }
@@ -134,6 +159,7 @@ export function buildReviewPrompt(input: AnswersPromptInput): string {
     tr("synth.rules"),
     "",
     ...changesNote(input),
+    ...testsNote(input),
     ...questionAndAnswers(input),
   ].join("\n");
 }
@@ -162,19 +188,21 @@ export function fitPrompt(
 /**
  * 받는 에이전트의 질문 길이 제한(명령줄 인자로 받는 에이전트) 안에 들도록 나눈 몫. 제한이 없으면 기본값.
  * 안내문(약 600자)과 태그 몫을 남기고 질문 15%, 답변 합계 65%, 답변 하나는 40% 까지. 코드 변경도 보내면 답변 합계에서
- * 35% 를 떼어 준다.
+ * 35% 를, 테스트 결과도 보내면 10% 를 떼어 준다.
  */
 export function synthesisBudget(
   limit: number | null,
-  changes = false,
-): Pick<AnswersPromptInput, "questionMax" | "totalMax" | "answerMax" | "changesMax"> {
+  { changes = false, tests = false }: { changes?: boolean; tests?: boolean } = {},
+): Pick<AnswersPromptInput, "questionMax" | "totalMax" | "answerMax" | "changesMax" | "testsMax"> {
   if (limit === null) return {};
   const changesMax = changes ? Math.min(CHANGES_TOTAL_MAX, Math.floor(limit * 0.35)) : 0;
+  const testsMax = tests ? Math.min(TESTS_TOTAL_MAX, Math.floor(limit * 0.1)) : 0;
   return {
     questionMax: Math.min(SYNTH_QUESTION_MAX, Math.floor(limit * 0.15)),
-    totalMax: Math.min(SYNTH_TOTAL_MAX, Math.floor(limit * 0.65) - changesMax),
+    totalMax: Math.min(SYNTH_TOTAL_MAX, Math.floor(limit * 0.65) - changesMax - testsMax),
     answerMax: Math.min(SYNTH_ANSWER_MAX, Math.floor(limit * 0.4)),
     ...(changes ? { changesMax } : {}),
+    ...(tests ? { testsMax } : {}),
   };
 }
 

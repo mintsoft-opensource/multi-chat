@@ -86,6 +86,7 @@ import {
   type Project,
 } from "./projects";
 import type { PromptChanges } from "./promptChanges";
+import type { PromptTests } from "./promptTests";
 import { isFinished, roundTurn } from "./race";
 import {
   buildReviewPrompt,
@@ -424,8 +425,9 @@ interface AppState {
    * 프로젝트의 테스트 설정을 바꾼다. 넘긴 칸만 바꾼다.
    * testCommand: 앞뒤 공백을 떼고, 비면 지운다 (테스트 단추가 설정을 연다).
    * linkDirs: 연결할 설치 폴더 — cleanLinkDirs 로 정리해 담는다 ([] = 아무것도 연결하지 않음).
+   * autoTest: 답이 모두 끝나면 테스트를 저절로 돌릴지 (autoTestRound).
    */
-  setProjectTesting: (projectId: string, patch: { testCommand?: string; linkDirs?: string[] }) => void;
+  setProjectTesting: (projectId: string, patch: { testCommand?: string; linkDirs?: string[]; autoTest?: boolean }) => void;
   /** 지금 프로젝트에서 빈 새 대화를 연다. */
   newChat: () => void;
   /** 저장된 대화를 연다 (다른 프로젝트의 대화면 프로젝트도 바뀐다). */
@@ -1080,10 +1082,30 @@ const turnChanges = (t?: Turn): PromptChanges | undefined =>
   hasChanges(t?.workspace)
     ? { files: t.workspace.files!, diff: diffTexts.get(diffKey(t.workspace)) ?? null }
     : undefined;
-const withChanges = (name: string, t: Turn): SynthesisSource => {
-  const changes = turnChanges(t);
-  return { name, text: t.text, ...(changes ? { changes } : {}) };
+/**
+ * 그 답의 코드에 돌린 테스트 결과 — 통과·실패로 끝난 것만. 답과 테스트 사이에 같은 사본에서 다른 턴이 돌았으면 이 답의
+ * 결과가 아니다 (테스트는 사본의 그때 상태로 돈다).
+ */
+export const turnTests = (conv: Conversation, t: Turn): PromptTests | undefined => {
+  const { test, workspace: ws } = t;
+  if (!test || !ws || (test.status !== "passed" && test.status !== "failed")) return undefined;
+  const moved = conv.turns
+    .slice(conv.turns.indexOf(t) + 1)
+    .some((x) => x.workspace?.root === ws.root && x.startedAt <= test.startedAt);
+  if (moved) return undefined;
+  return { command: test.command, passed: test.status === "passed", exitCode: test.exitCode, output: test.output };
 };
+/** 합쳐 정리하기·서로 검토에 넣을 답 — 글과, 있으면 바꾼 코드와 그 테스트 결과. */
+const answerSource = (name: string, conv: Conversation, t: Turn): SynthesisSource => {
+  const changes = turnChanges(t);
+  const tests = turnTests(conv, t);
+  return { name, text: t.text, ...(changes ? { changes } : {}), ...(tests ? { tests } : {}) };
+};
+/** 프롬프트에 코드 변경·테스트 결과가 들어가는지 — 길이 제한을 나눌 때 본다 (synthesisBudget). */
+const extrasOf = (list: (SynthesisSource | undefined)[], ownTests?: PromptTests) => ({
+  changes: list.some((a) => a?.changes),
+  tests: !!ownTests || list.some((a) => a?.tests),
+});
 
 /** 그 라운드에서 에이전트들이 바꾼 코드의 차이를 읽어 둔다 (바뀐 내용을 확인하는 중이면 기다린다). 못 읽은 것은 넘어간다. */
 async function loadChanges(get: () => AppState, roundId: string, agentIds: string[]): Promise<void> {
@@ -1115,7 +1137,7 @@ function synthesisParts(s: PromptState, agentId: string, roundId: string, source
     .flatMap((id) => {
       const t = roundTurn(s.conversations[id], roundId);
       const d = findAgent(s.settings.custom, id);
-      return d && isFinished(t) ? [{ id, ...withChanges(d.name, t) }] : [];
+      return d && isFinished(t) ? [{ id, ...answerSource(d.name, s.conversations[id], t) }] : [];
     });
   return { mine: isFinished(mine) ? mine : undefined, sources };
 }
@@ -1132,14 +1154,16 @@ function synthesisText(
   embed: boolean,
 ) {
   const { limit, measure } = promptRoom(s, def, embed);
-  const own = embed && parts.mine ? withChanges(def.name, parts.mine) : undefined;
+  const own = embed && parts.mine ? answerSource(def.name, s.conversations[def.id], parts.mine) : undefined;
   const answers: SynthesisSource[] = parts.sources;
-  const changes = [own, ...answers].some((a) => a?.changes);
+  const mineTests = !embed && parts.mine ? turnTests(s.conversations[def.id], parts.mine) : undefined;
+  const ownTests = mineTests && { name: def.name, tests: mineTests };
+  const extras = extrasOf([own, ...answers], ownTests?.tests);
   // 서로 검토 라운드의 답을 합칠 때는 그 라운드가 담아 둔 원래 질문을 쓴다 (prompt 는 표시말).
   const question = round.question ?? round.prompt;
   return fitPrompt(
     (room) =>
-      buildSynthesisPrompt({ question, answers, includeOwn: !!parts.mine, own, ...synthesisBudget(room, changes) }),
+      buildSynthesisPrompt({ question, answers, includeOwn: !!parts.mine, own, ownTests, ...synthesisBudget(room, extras) }),
     limit,
     measure,
   );
@@ -1150,7 +1174,7 @@ function reviewParts(s: PromptState, agentId: string, roundId: string, peers: st
   const pool = peers.flatMap((id) => {
     const d = findAgent(s.settings.custom, id);
     const t = roundTurn(s.conversations[id], roundId);
-    return d && isFinished(t) ? [{ id, ...withChanges(d.name, t) }] : [];
+    return d && isFinished(t) ? [{ id, ...answerSource(d.name, s.conversations[id], t) }] : [];
   });
   return { mine: pool.find((p) => p.id === agentId), others: pool.filter((p) => p.id !== agentId) };
 }
@@ -1162,9 +1186,11 @@ function reviewText(s: PromptState, def: AgentDef, round: Round, parts: ReturnTy
   const question = round.question ?? round.prompt;
   const own: SynthesisSource | undefined = embed ? parts.mine : undefined;
   const answers: SynthesisSource[] = parts.others;
-  const changes = [own, ...answers].some((a) => a?.changes);
+  const mineTests = embed ? undefined : parts.mine?.tests;
+  const ownTests = mineTests && { name: def.name, tests: mineTests };
+  const extras = extrasOf([own, ...answers], ownTests?.tests);
   return fitPrompt(
-    (room) => buildReviewPrompt({ question, answers, includeOwn: !!parts.mine, own, ...synthesisBudget(room, changes) }),
+    (room) => buildReviewPrompt({ question, answers, includeOwn: !!parts.mine, own, ownTests, ...synthesisBudget(room, extras) }),
     limit,
     measure,
   );
@@ -1559,6 +1585,80 @@ export const useApp = create<AppState>()(
         }, RESTORE_POLL_MS);
       };
 
+      /** 그 대화의 그 질문을 테스트한다 (거절 조건은 부르는 쪽이 먼저 본다). 첫 기다림 전에 도는 테스트로 오른다. */
+      const testRound = async (
+        chatId: string,
+        roundId: string,
+        targets: string[],
+        command: string,
+        linkDirs: string[],
+      ): Promise<void> => {
+        // 앞 턴의 바뀐 내용 확인·다시 맞추기·적용·다른 테스트가 끝난 뒤에 돌린다. 자기를 기다리지 않게 등록하기 전에 모은다.
+        const idle = workspaceIdle([chatId]);
+        const running = runTestRound({
+          roundId,
+          chatId,
+          targets,
+          command,
+          linkDirs,
+          idle,
+          hooks: {
+            target: (agentId) => {
+              const st = get();
+              const session = chatId === st.activeChat ? st : st.stash[chatId];
+              if (!session || !st.chats.some((c) => c.id === chatId)) return "gone"; // 그 사이 대화를 지웠다
+              const conv = convOf(session.conversations, agentId);
+              const turn = roundTurn(conv, roundId);
+              const ws = turn?.workspace;
+              if (!turn || !ws?.root) return null;
+              // 사본의 지금 상태 — 같은 에이전트가 뒤에 답을 더 냈으면 그 턴이 확인한 커밋, 그 뒤 테스트가 남긴 것을
+              // 기록했으면 그 커밋.
+              const head = copyHead(conv.turns, ws.root);
+              return { turnId: turn.id, source: ws.source, root: ws.root, ...(head ? { head } : {}) };
+            },
+            update: (agentId, turnId, fn) =>
+              patchChat(chatId, (convs) =>
+                updateTurn(convs, agentId, turnId, (t) => {
+                  const next = fn(t.test);
+                  if (next === t.test) return t;
+                  const { test: _was, ...rest } = t;
+                  return next ? { ...rest, test: next } : rest;
+                }),
+              ),
+            save: () => void persistChat(chatId),
+          },
+        });
+        set((st) => ({ testing: [...st.testing, roundId] }));
+        try {
+          await running;
+        } finally {
+          set((st) => ({ testing: st.testing.filter((x) => x !== roundId) }));
+          // 다 끝났다 — 다른 대화로 옮겼으면 이제 메모리 사본을 비울 수 있다.
+          void persistChat(chatId);
+        }
+      };
+
+      /**
+       * 답이 끝나면 자동으로 테스트 (프로젝트의 autoTest): 그 질문의 답과 바뀐 내용 확인이 모두 끝났고 코드를 바꾼 답이
+       * 있으면 "테스트 실행"을 누른 것과 똑같이 돌린다. 턴이 끝날 때마다 부른다 — 마지막 것에서만 조건이 맞는다. 보고 있지
+       * 않은 대화도 돌린다. 돌릴 수 없으면(사본에서 뒤의 질문이 도는 중 등) 알리지 않고 넘어간다 — 단추로 돌릴 수 있다.
+       */
+      const autoTestRound = (chatId: string, roundId: string) => {
+        const s = get();
+        const meta = s.chats.find((c) => c.id === chatId);
+        const project = s.projects.find((p) => p.id === meta?.projectId);
+        const command = project?.testCommand?.trim();
+        const session = chatId === s.activeChat ? s : s.stash[chatId];
+        const round = session?.rounds.find((r) => r.id === roundId);
+        if (!project?.autoTest || !command || !session || !round || s.updating || testRunning(roundId)) return;
+        const turns = round.agentIds.map((id) => roundTurn(session.conversations[id], roundId));
+        if (turns.some((t) => t?.status === "running" || t?.workspace?.pending)) return;
+        if (!turns.some((t) => t?.status === "done" && hasChanges(t.workspace))) return;
+        const targets = testTargets(session, roundId);
+        if (targets.some((id) => isBusy(convOf(session.conversations, id)))) return;
+        void testRound(chatId, roundId, targets, command, projectLinkDirs(project));
+      };
+
       return {
         statuses: {},
         detecting: false,
@@ -1829,6 +1929,8 @@ export const useApp = create<AppState>()(
                   else delete next.testCommand;
                 }
                 if (patch.linkDirs !== undefined) next.linkDirs = cleanLinkDirs(patch.linkDirs);
+                if (patch.autoTest) next.autoTest = true;
+                else if (patch.autoTest === false) delete next.autoTest;
                 return next;
               }),
             };
@@ -2163,10 +2265,16 @@ export const useApp = create<AppState>()(
                 turn: done,
                 agentName: (id) => findAgent(st.settings.custom, id)?.name ?? id,
               });
-            if (!workspace || !chatId) return;
+            if (!chatId) return;
+            if (!workspace) {
+              if (roundId) autoTestRound(chatId, roundId);
+              return;
+            }
             const key = `${chatId}:${agentId}`;
             const job: Promise<void> = captureWorkspace().finally(() => {
               if (captures.get(key) === job) captures.delete(key);
+              // 이 확인을 목록에서 뺀 뒤, 저장이 메모리 사본을 비우기 전에 (같은 틱) 테스트를 올린다.
+              if (roundId) autoTestRound(chatId, roundId);
             });
             captures.set(key, job);
           };
@@ -2754,49 +2862,7 @@ export const useApp = create<AppState>()(
             toast(set, tr("store.testsRunning"), "danger");
             return true;
           }
-          // 앞 턴의 바뀐 내용 확인·다시 맞추기·적용·다른 테스트가 끝난 뒤에 돌린다. 자기를 기다리지 않게 등록하기 전에 모은다.
-          const idle = workspaceIdle([chatId]);
-          const running = runTestRound({
-            roundId,
-            chatId,
-            targets,
-            command,
-            linkDirs: projectLinkDirs(project),
-            idle,
-            hooks: {
-              target: (agentId) => {
-                const st = get();
-                const session = chatId === st.activeChat ? st : st.stash[chatId];
-                if (!session || !st.chats.some((c) => c.id === chatId)) return "gone"; // 그 사이 대화를 지웠다
-                const conv = convOf(session.conversations, agentId);
-                const turn = roundTurn(conv, roundId);
-                const ws = turn?.workspace;
-                if (!turn || !ws?.root) return null;
-                // 사본의 지금 상태 — 같은 에이전트가 뒤에 답을 더 냈으면 그 턴이 확인한 커밋, 그 뒤 테스트가 남긴 것을
-                // 기록했으면 그 커밋.
-                const head = copyHead(conv.turns, ws.root);
-                return { turnId: turn.id, source: ws.source, root: ws.root, ...(head ? { head } : {}) };
-              },
-              update: (agentId, turnId, fn) =>
-                patchChat(chatId, (convs) =>
-                  updateTurn(convs, agentId, turnId, (t) => {
-                    const next = fn(t.test);
-                    if (next === t.test) return t;
-                    const { test: _was, ...rest } = t;
-                    return next ? { ...rest, test: next } : rest;
-                  }),
-                ),
-              save: () => void persistChat(chatId),
-            },
-          });
-          set((st) => ({ testing: [...st.testing, roundId] }));
-          try {
-            await running;
-          } finally {
-            set((st) => ({ testing: st.testing.filter((x) => x !== roundId) }));
-            // 다 끝났다 — 다른 대화로 옮겼으면 이제 메모리 사본을 비울 수 있다.
-            void persistChat(chatId);
-          }
+          await testRound(chatId, roundId, targets, command, projectLinkDirs(project));
           return true;
         },
 

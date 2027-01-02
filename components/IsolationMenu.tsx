@@ -240,6 +240,7 @@ function TestSettings({ project, asked, onEntered }: { project: Project; asked: 
   const t = useT();
   const ids = useId();
   const storedCommand = project.testCommand ?? "";
+  const auto = !!project.autoTest;
   const storedDirs = projectLinkDirs(project).join(", ");
   const [command, setCommand] = useState(storedCommand);
   const [dirs, setDirs] = useState(storedDirs);
@@ -350,6 +351,22 @@ function TestSettings({ project, asked, onEntered }: { project: Project; asked: 
         }}
         className={clsx(fieldClass, "mt-1.5 font-mono text-[12.5px]")}
       />
+
+      <div className={clsx(labelRow, "mt-3")}>
+        <span aria-hidden className={labelClass}>
+          {t("tests.auto")}
+        </span>
+        <Switch
+          checked={auto}
+          disabled={!auto && !command.trim()}
+          label={t("tests.auto")}
+          describedBy={`${ids}-auto-hint`}
+          onChange={(v) => useApp.getState().setProjectTesting(project.id, { autoTest: v })}
+        />
+      </div>
+      <p id={`${ids}-auto-hint`} className={clsx(note, "mt-1 text-fg-3")}>
+        {t(auto || command.trim() ? "tests.autoHint" : "tests.autoNeedsCommand")}
+      </p>
 
       <div className={clsx(labelRow, "mt-3")}>
         <label htmlFor={`${ids}-dirs`} className={labelClass}>

@@ -103,11 +103,16 @@ export const en: Record<keyof typeof ko, string> = {
     "4. Review code changes by reading the diffs themselves. Point out bugs, missed cases and unnecessary changes with the file they're in, then say whose changes are best to apply and what to fix first.",
   "synth.changesNote":
     "For agents that edited files, <changes> below their answer lists the changed files and the git diff. Each agent worked in its own separate folder, so judge other agents' changes from these diffs rather than looking for them in the current folder.",
+  "synth.testsNote":
+    "<tests> is the result of running the project's tests on that agent's changes. If they failed, find the cause in the diff and explain it. If they passed, still review the diff, since the tests may not cover every case.",
+  "synth.clippedOutput": "…({n} earlier output lines omitted)",
   "synth.clippedLines": "…({n} more diff lines in this file omitted)",
   "synth.moreFiles": "…({n} more files)",
   "synth.moreDiffs": "…(diffs of the other {n} files omitted)",
   "synth.noDiff": "(The diff couldn't be read, so only the file list is included)",
   "synth.withChanges": "The code changes each agent made are sent too.",
+  "synth.withChangesTests": "The code changes each agent made and their test results are sent too.",
+  "synth.testsPending": "Tests are still running. Send after they finish to include the results.",
   "synth.preparing": "Reading changes…",
   "synth.labelOwn": "Merge: compare my answer with {names}",
   "synth.labelAll": "Merge: compare answers from {names}",
@@ -938,6 +943,10 @@ export const en: Record<keyof typeof ko, string> = {
   "tests.commandPh": "e.g. npm test",
   "tests.commandHint":
     "“Run tests” in the question strip runs this command in each agent work folder, one at a time, and shows side by side whose changes pass. It runs at the original folder's place inside the agent work folder. On Windows it runs in cmd.exe (&& works; PowerShell syntax doesn't).",
+  "tests.auto": "Test automatically after answers",
+  "tests.autoHint":
+    "Runs as soon as every agent has answered, if any files changed. Code the agents changed runs on this computer before you review it, so turn this on only for projects you trust.",
+  "tests.autoNeedsCommand": "Enter a test command to turn this on.",
   "tests.commandNeeded": "Enter a test command, then press “Run tests” again.",
   "tests.linkDirs": "Folders to link",
   "tests.linkDirsPh": "Nothing linked",

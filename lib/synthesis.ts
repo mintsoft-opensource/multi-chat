@@ -3,12 +3,22 @@
  * 쓰는 프롬프트. 화면에는 이 긴 글 대신 짧은 표시말(synthesisLabel·reviewLabel)이 질문 자리에 보인다.
  */
 import { formatNumber, t as tr } from "./i18n";
+import {
+  CHANGES_AGENT_MAX,
+  CHANGES_TOTAL_MAX,
+  changesLength,
+  formatChanges,
+  shareBudget,
+  type PromptChanges,
+} from "./promptChanges";
 import { safeSlice } from "./text";
 
 export interface SynthesisSource {
   /** 답한 에이전트 이름. */
   name: string;
   text: string;
+  /** 그 답을 내며 바꾼 코드 (작업 폴더 분리로 실행했고 바뀐 파일이 있을 때만). */
+  changes?: PromptChanges;
 }
 
 /** 답변 하나에서 보내는 최대 글자 수. */
@@ -26,21 +36,9 @@ export function clipText(text: string, max: number): string {
   return `${kept.trimEnd()}\n${tr("synth.clipped", { n: formatNumber(t.length - kept.length) })}`;
 }
 
-/**
- * 답변마다 보낼 글자 수. 짧은 답변이 남긴 몫은 긴 답변이 나눠 쓴다 (물 채우기).
- * 어느 답변도 perMax 를 넘지 않고, 합은 totalMax 를 넘지 않는다.
- */
-export function answerBudgets(lengths: number[], perMax = SYNTH_ANSWER_MAX, totalMax = SYNTH_TOTAL_MAX): number[] {
-  const out = lengths.map(() => 0);
-  const order = lengths.map((len, i) => ({ len: Math.min(len, perMax), i })).sort((a, b) => a.len - b.len);
-  let left = totalMax;
-  order.forEach(({ len, i }, k) => {
-    const share = Math.floor(left / (order.length - k));
-    out[i] = Math.min(len, share);
-    left -= out[i];
-  });
-  return out;
-}
+/** 답변마다 보낼 글자 수 (shareBudget). */
+export const answerBudgets = (lengths: number[], perMax = SYNTH_ANSWER_MAX, totalMax = SYNTH_TOTAL_MAX) =>
+  shareBudget(lengths, perMax, totalMax);
 
 /** 꺾쇠 태그 안에 넣는 이름 — 따옴표·꺾쇠가 태그를 깨지 않게. */
 const attr = (name: string) => name.replace(/["<>]/g, "'");
@@ -60,17 +58,37 @@ export interface AnswersPromptInput {
   answerMax?: number;
   totalMax?: number;
   questionMax?: number;
+  /** 코드 변경을 모두 합쳐 보내는 최대 글자 수. */
+  changesMax?: number;
 }
+
+const withOwn = (input: AnswersPromptInput) => (input.own ? [input.own, ...input.answers] : input.answers);
+
+/** 답변들 가운데 코드 변경이 함께 있는 것이 있으면 할 일에 덧붙일 줄 — 없으면 프롬프트는 답변 글만으로 만든다. */
+const changesStep = (input: AnswersPromptInput) =>
+  withOwn(input).some((a) => a.changes) ? [tr("synth.stepChanges")] : [];
+const changesNote = (input: AnswersPromptInput) =>
+  withOwn(input).some((a) => a.changes) ? [tr("synth.changesNote"), ""] : [];
 
 /** 질문 블록과 (자기 답변이 있으면 맨 앞에 둔) 답변 블록들 — 답변은 몫 나누기로 자른다. */
 function questionAndAnswers(input: AnswersPromptInput): string[] {
-  const answers = input.own ? [input.own, ...input.answers] : input.answers;
+  const answers = withOwn(input);
   const budgets = answerBudgets(
     answers.map((a) => a.text.trim().length),
     input.answerMax,
     input.totalMax,
   );
-  const blocks = answers.map((a, i) => `<answer agent="${attr(a.name)}">\n${clipText(a.text, budgets[i])}\n</answer>`);
+  const changeBudgets = shareBudget(
+    answers.map((a) => (a.changes ? changesLength(a.changes) : 0)),
+    CHANGES_AGENT_MAX,
+    input.changesMax ?? CHANGES_TOTAL_MAX,
+  );
+  const blocks = answers.map((a, i) => {
+    const name = attr(a.name);
+    const answer = `<answer agent="${name}">\n${clipText(a.text, budgets[i])}\n</answer>`;
+    if (!a.changes) return answer;
+    return `${answer}\n<changes agent="${name}">\n${formatChanges(a.changes, changeBudgets[i])}\n</changes>`;
+  });
   return [
     `<question>\n${clipText(input.question, input.questionMax ?? SYNTH_QUESTION_MAX)}\n</question>`,
     "",
@@ -87,9 +105,11 @@ export function buildSynthesisPrompt(input: AnswersPromptInput): string {
     tr("synth.step1"),
     tr("synth.step2"),
     tr("synth.step3"),
+    ...changesStep(input),
     "",
     tr("synth.rules"),
     "",
+    ...changesNote(input),
     ...questionAndAnswers(input),
   ].join("\n");
 }
@@ -109,9 +129,11 @@ export function buildReviewPrompt(input: AnswersPromptInput): string {
     tr("review.step1"),
     tr(hasOwn ? "review.step2" : "review.step2None"),
     tr(hasOwn ? "review.step3" : "review.step3None"),
+    ...changesStep(input),
     "",
     tr("synth.rules"),
     "",
+    ...changesNote(input),
     ...questionAndAnswers(input),
   ].join("\n");
 }
@@ -139,14 +161,20 @@ export function fitPrompt(
 
 /**
  * 받는 에이전트의 질문 길이 제한(명령줄 인자로 받는 에이전트) 안에 들도록 나눈 몫. 제한이 없으면 기본값.
- * 안내문(약 600자)과 태그 몫을 남기고 질문 15%, 답변 합계 65%, 답변 하나는 40% 까지.
+ * 안내문(약 600자)과 태그 몫을 남기고 질문 15%, 답변 합계 65%, 답변 하나는 40% 까지. 코드 변경도 보내면 답변 합계에서
+ * 35% 를 떼어 준다.
  */
-export function synthesisBudget(limit: number | null): { questionMax?: number; totalMax?: number; answerMax?: number } {
+export function synthesisBudget(
+  limit: number | null,
+  changes = false,
+): Pick<AnswersPromptInput, "questionMax" | "totalMax" | "answerMax" | "changesMax"> {
   if (limit === null) return {};
+  const changesMax = changes ? Math.min(CHANGES_TOTAL_MAX, Math.floor(limit * 0.35)) : 0;
   return {
     questionMax: Math.min(SYNTH_QUESTION_MAX, Math.floor(limit * 0.15)),
-    totalMax: Math.min(SYNTH_TOTAL_MAX, Math.floor(limit * 0.65)),
+    totalMax: Math.min(SYNTH_TOTAL_MAX, Math.floor(limit * 0.65) - changesMax),
     answerMax: Math.min(SYNTH_ANSWER_MAX, Math.floor(limit * 0.4)),
+    ...(changes ? { changesMax } : {}),
   };
 }
 

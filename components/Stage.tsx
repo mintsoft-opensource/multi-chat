@@ -19,7 +19,7 @@ import { PRESETS, type AgentDef } from "@/lib/agents";
 import { rich, tn, useT, type MessageKey } from "@/lib/i18n";
 import { MIN_ROW, gridColumns } from "@/lib/layout";
 import { samePath } from "@/lib/projects";
-import { finishedIds, laneGeometry, type Race } from "@/lib/race";
+import { finishedIds, laneGeometry, roundTurn, type Race } from "@/lib/race";
 import { convOf, isBusy, reviewCandidates, testTargets, useAgent, useAgents, useApp } from "@/lib/store";
 import { fmtSec } from "@/lib/useNow";
 import { AgentPanel } from "./AgentPanel";
@@ -31,7 +31,7 @@ import { ReviewIcon, RoundTag, roundTitle, stripButton, stripOff, stripOn } from
 import { RoundTests } from "./RoundTests";
 import { SavePromptButton } from "./SavedPrompts";
 import { AgentTip, Button, floatClass, rovingKeyDown } from "./ui";
-import { canCompareChanges, openChanges } from "./WorkspaceChanges";
+import { canCompareChanges, changeState, openChanges } from "./WorkspaceChanges";
 
 export type StageMode = "setup" | "welcome" | "panes";
 
@@ -343,6 +343,10 @@ function FinishBars({ race, now }: { race: Race; now: number }) {
   );
 }
 
+/** 이 에이전트들 가운데 그 질문에서 코드를 바꾼 것이 있는지 — 있으면 합치기·검토에 차이도 함께 간다. */
+const useSendsChanges = (roundId: string, ids: string[]) =>
+  useApp((s) => ids.some((id) => changeState(roundTurn(s.conversations[id], roundId)) === "changed"));
+
 /** "합쳐 정리하기" — 끝난 답변들을 한 에이전트에게 보내 비교·정리를 맡긴다. 맡길 에이전트를 고르는 메뉴. */
 function SynthMenu({
   roundId,
@@ -363,6 +367,9 @@ function SynthMenu({
   const trigger = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
   const conversations = useApp((s) => s.conversations);
+  const sendsChanges = useSendsChanges(roundId, finished);
+  // 바뀐 코드를 읽어 보내는 동안 다시 누르지 못하게.
+  const [sending, setSending] = useState(false);
   // 열면 고를 수 있는 첫 항목으로 포커스를 옮긴다 (메뉴 안은 방향키로 다닌다).
   useEffect(() => {
     if (open) menu.current?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')?.focus();
@@ -371,9 +378,11 @@ function SynthMenu({
     setOpen(false);
     if (refocus) trigger.current?.focus();
   };
-  const pick = (id: string) => {
+  const pick = async (id: string) => {
     const app = useApp.getState();
-    if (!app.synthesize(id, roundId, finished)) return;
+    setSending(true);
+    const sent = await app.synthesize(id, roundId, finished).finally(() => setSending(false));
+    if (!sent) return;
     setOpen(false);
     // 결과는 그 에이전트 칸의 다음 답변으로 온다 — 크게 보기 중이면 그 칸으로 옮기고, 칸을 맨 아래로 내려 보이게 한다.
     if (app.focused && app.focused !== id) app.setFocused(id);
@@ -416,6 +425,7 @@ function SynthMenu({
         >
           <p className="px-2.5 pt-2 pb-2 text-xs leading-[18px] break-keep text-fg-3">
             {tn("stage.mergeDesc", finished.length)}
+            {sendsChanges && ` ${t("synth.withChanges")}`}
           </p>
           <p className="px-2.5 pb-1 text-xs font-medium text-fg-2">{t("stage.mergeTo")}</p>
           {visible.map((a) => {
@@ -427,7 +437,8 @@ function SynthMenu({
                 role="menuitem"
                 tabIndex={-1}
                 disabled={busy}
-                onClick={() => pick(a.id)}
+                aria-disabled={sending || undefined}
+                onClick={() => !sending && void pick(a.id)}
                 className={clsx(
                   "flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-[13px]",
                   busy ? "cursor-not-allowed text-fg-4" : "text-fg hover:bg-raised",
@@ -464,14 +475,18 @@ function ReviewMenu({ roundId, describedBy }: { roundId: string; describedBy?: s
   const panel = useRef<HTMLDivElement>(null);
   const ready = candidates.length >= 2;
   const picked = candidates.filter((id) => !excluded.includes(id));
+  const sendsChanges = useSendsChanges(roundId, picked);
+  const [sending, setSending] = useState(false);
   useEffect(() => {
     if (open) panel.current?.querySelector<HTMLButtonElement>('[role="checkbox"]')?.focus();
   }, [open]);
 
-  const send = () => {
+  const send = async () => {
     const app = useApp.getState();
+    setSending(true);
     // 보내지 못한 까닭(응답 중·길이 초과 등)은 스토어가 알림으로 알린다.
-    if (!app.crossReview(roundId, picked)) return;
+    const sent = await app.crossReview(roundId, picked).finally(() => setSending(false));
+    if (!sent) return;
     setOpen(false);
     // 결과는 참여한 에이전트 칸마다 다음 답변으로 온다 — 크게 보기 중인 칸이 참여하지 않았으면 나란히 보기로 돌린다.
     if (app.focused && !picked.includes(app.focused)) app.setFocused(null);
@@ -517,6 +532,7 @@ function ReviewMenu({ roundId, describedBy }: { roundId: string; describedBy?: s
         >
           <p className="px-2.5 pt-2 pb-2.5 text-xs leading-[18px] break-keep text-fg-3">
             {t("review.desc", { n: nextSeq })}
+            {sendsChanges && ` ${t("synth.withChanges")}`}
           </p>
           <p id={`${roundId}-reviewers`} className="px-2.5 pb-1 text-xs font-medium text-fg-2">
             {t("review.participants")}
@@ -551,8 +567,8 @@ function ReviewMenu({ roundId, describedBy }: { roundId: string; describedBy?: s
             })}
           </div>
           <div className="flex items-center gap-2.5 px-1.5 pt-2.5 pb-1.5">
-            <Button size="sm" variant="primary" disabled={picked.length < 2} onClick={send}>
-              {tn("review.send", picked.length)}
+            <Button size="sm" variant="primary" disabled={picked.length < 2 || sending} onClick={() => void send()}>
+              {sending ? t("synth.preparing") : tn("review.send", picked.length)}
             </Button>
             {picked.length < 2 && <span className="text-xs break-keep text-fg-3">{t("review.needTwo")}</span>}
           </div>

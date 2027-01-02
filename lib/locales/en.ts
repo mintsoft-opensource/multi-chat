@@ -99,6 +99,16 @@ export const en: Record<keyof typeof ko, string> = {
   "synth.step3": "3. Finally, write one final answer that combines only the best parts.",
   "synth.rules":
     "Write your answer in the same language as the original question, and don't edit files or run commands unless you really need to.",
+  "synth.stepChanges":
+    "4. Review code changes by reading the diffs themselves. Point out bugs, missed cases and unnecessary changes with the file they're in, then say whose changes are best to apply and what to fix first.",
+  "synth.changesNote":
+    "For agents that edited files, <changes> below their answer lists the changed files and the git diff. Each agent worked in its own separate folder, so judge other agents' changes from these diffs rather than looking for them in the current folder.",
+  "synth.clippedLines": "…({n} more diff lines in this file omitted)",
+  "synth.moreFiles": "…({n} more files)",
+  "synth.moreDiffs": "…(diffs of the other {n} files omitted)",
+  "synth.noDiff": "(The diff couldn't be read, so only the file list is included)",
+  "synth.withChanges": "The code changes each agent made are sent too.",
+  "synth.preparing": "Reading changes…",
   "synth.labelOwn": "Merge: compare my answer with {names}",
   "synth.labelAll": "Merge: compare answers from {names}",
 

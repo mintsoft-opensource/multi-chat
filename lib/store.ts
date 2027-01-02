@@ -85,6 +85,7 @@ import {
   splitDirsForFlag,
   type Project,
 } from "./projects";
+import type { PromptChanges } from "./promptChanges";
 import { isFinished, roundTurn } from "./race";
 import {
   buildReviewPrompt,
@@ -94,6 +95,7 @@ import {
   reviewRoundLabel,
   synthesisBudget,
   synthesisLabel,
+  type SynthesisSource,
 } from "./synthesis";
 import {
   chatTesting,
@@ -467,9 +469,10 @@ interface AppState {
    * 서로 검토시키기: roundId 라운드의 끝난 답변들을 참여 에이전트끼리 서로 검토하게 한다. 각 에이전트는 다른 참여
    * 에이전트들의 답변에서 틀린 곳·빠진 곳을 짚고 자기 답변과 견줘 고친 최종 답변을 쓴다. 결과는 새 라운드
    * (kind "review", source = roundId)로 나란히 나온다.
+   * 작업 폴더 분리로 실행한 답이면 바꾼 코드의 차이도 읽어 함께 보낸다.
    * agentIds: 참여 에이전트 (없으면 reviewCandidates). 끝난 답변이 2개 이상이어야 한다. 보냈으면 true.
    */
-  crossReview: (roundId: string, agentIds?: string[]) => boolean;
+  crossReview: (roundId: string, agentIds?: string[]) => Promise<boolean>;
   /**
    * 작업 폴더 분리로 실행한 턴의 차이 (unified diff). 아직 확인 중이거나 확인하지 못했으면 지금 언어의 오류로 거절된다.
    * 바뀐 파일이 없으면 빈 글.
@@ -534,9 +537,9 @@ interface AppState {
   setBest: (roundId: string, agentId: string) => void;
   /**
    * 합쳐 정리하기: agentId 에게 그 질문과 sourceIds 에이전트들의 끝난 답변을 보내 비교·정리를 맡긴다.
-   * 결과는 agentId 칸의 다음 답변으로 나타난다. 보냈으면 true.
+   * 결과는 agentId 칸의 다음 답변으로 나타난다. 바꾼 코드의 차이도 함께 보낸다 (crossReview 와 같음). 보냈으면 true.
    */
-  synthesize: (agentId: string, roundId: string, sourceIds: string[]) => boolean;
+  synthesize: (agentId: string, roundId: string, sourceIds: string[]) => Promise<boolean>;
   openCompare: (target: CompareTarget | null) => void;
   /** 대화를 마크다운 파일로 내보낸다 (열려 있지 않은 대화는 파일에서 읽는다). */
   exportChat: (id: string) => Promise<void>;
@@ -1063,6 +1066,44 @@ export function promptRoom(
   };
 }
 
+/**
+ * 프롬프트에 넣으려고 읽어 둔 차이 (기록한 커밋마다). 프롬프트는 보낼 때·세션을 못 쓰게 됐을 때 바로(동기) 만들어야
+ * 해서, 보내기 전에 loadChanges 로 채운다. 커밋의 차이는 바뀌지 않으니 오래된 것부터 버리기만 한다.
+ */
+const diffTexts = new Map<string, string>();
+const DIFF_TEXTS_MAX = 24;
+const diffKey = (ws: TurnWorkspace) => `${ws.root}\n${ws.base}\n${ws.head}`;
+const hasChanges = (ws?: TurnWorkspace): ws is TurnWorkspace => !!ws?.head && !!ws.files?.length;
+
+/** 그 턴이 바꾼 코드 — 프롬프트에 넣을 꼴. 바꾼 것이 없으면 undefined, 차이를 읽지 못했으면 파일 목록만. */
+const turnChanges = (t?: Turn): PromptChanges | undefined =>
+  hasChanges(t?.workspace)
+    ? { files: t.workspace.files!, diff: diffTexts.get(diffKey(t.workspace)) ?? null }
+    : undefined;
+const withChanges = (name: string, t: Turn): SynthesisSource => {
+  const changes = turnChanges(t);
+  return { name, text: t.text, ...(changes ? { changes } : {}) };
+};
+
+/** 그 라운드에서 에이전트들이 바꾼 코드의 차이를 읽어 둔다 (바뀐 내용을 확인하는 중이면 기다린다). 못 읽은 것은 넘어간다. */
+async function loadChanges(get: () => AppState, roundId: string, agentIds: string[]): Promise<void> {
+  const chatId = get().activeChat;
+  await Promise.all(
+    agentIds.map(async (id) => {
+      await captures.get(`${chatId}:${id}`);
+      const ws = roundTurn(get().conversations[id], roundId)?.workspace;
+      if (!hasChanges(ws) || diffTexts.has(diffKey(ws))) return;
+      try {
+        const { text } = await workspaceDiff(ws.root, ws.base, ws.head!);
+        diffTexts.set(diffKey(ws), text);
+        if (diffTexts.size > DIFF_TEXTS_MAX) diffTexts.delete(diffTexts.keys().next().value!);
+      } catch (err) {
+        console.warn("workspace_diff", err);
+      }
+    }),
+  );
+}
+
 /** 합쳐 정리하기·서로 검토 프롬프트를 만들 때 보는 상태. */
 type PromptState = Pick<AppState, "conversations" | "platform" | "projects" | "activeProject" | "rounds" | "settings">;
 
@@ -1074,7 +1115,7 @@ function synthesisParts(s: PromptState, agentId: string, roundId: string, source
     .flatMap((id) => {
       const t = roundTurn(s.conversations[id], roundId);
       const d = findAgent(s.settings.custom, id);
-      return d && isFinished(t) ? [{ id, name: d.name, text: t.text }] : [];
+      return d && isFinished(t) ? [{ id, ...withChanges(d.name, t) }] : [];
     });
   return { mine: isFinished(mine) ? mine : undefined, sources };
 }
@@ -1091,13 +1132,14 @@ function synthesisText(
   embed: boolean,
 ) {
   const { limit, measure } = promptRoom(s, def, embed);
-  const own = embed && parts.mine ? { name: def.name, text: parts.mine.text } : undefined;
-  const answers = parts.sources.map(({ name, text }) => ({ name, text }));
+  const own = embed && parts.mine ? withChanges(def.name, parts.mine) : undefined;
+  const answers: SynthesisSource[] = parts.sources;
+  const changes = [own, ...answers].some((a) => a?.changes);
   // 서로 검토 라운드의 답을 합칠 때는 그 라운드가 담아 둔 원래 질문을 쓴다 (prompt 는 표시말).
   const question = round.question ?? round.prompt;
   return fitPrompt(
     (room) =>
-      buildSynthesisPrompt({ question, answers, includeOwn: !!parts.mine, own, ...synthesisBudget(room) }),
+      buildSynthesisPrompt({ question, answers, includeOwn: !!parts.mine, own, ...synthesisBudget(room, changes) }),
     limit,
     measure,
   );
@@ -1108,7 +1150,7 @@ function reviewParts(s: PromptState, agentId: string, roundId: string, peers: st
   const pool = peers.flatMap((id) => {
     const d = findAgent(s.settings.custom, id);
     const t = roundTurn(s.conversations[id], roundId);
-    return d && isFinished(t) ? [{ id, name: d.name, text: t.text }] : [];
+    return d && isFinished(t) ? [{ id, ...withChanges(d.name, t) }] : [];
   });
   return { mine: pool.find((p) => p.id === agentId), others: pool.filter((p) => p.id !== agentId) };
 }
@@ -1118,10 +1160,11 @@ function reviewText(s: PromptState, def: AgentDef, round: Round, parts: ReturnTy
   const { limit, measure } = promptRoom(s, def, embed);
   // 서로 검토 라운드를 다시 검토하면 그 라운드가 담아 둔 원래 질문을 쓴다 (prompt 는 표시말).
   const question = round.question ?? round.prompt;
-  const own = embed && parts.mine ? { name: def.name, text: parts.mine.text } : undefined;
-  const answers = parts.others.map(({ name, text }) => ({ name, text }));
+  const own: SynthesisSource | undefined = embed ? parts.mine : undefined;
+  const answers: SynthesisSource[] = parts.others;
+  const changes = [own, ...answers].some((a) => a?.changes);
   return fitPrompt(
-    (room) => buildReviewPrompt({ question, answers, includeOwn: !!parts.mine, own, ...synthesisBudget(room) }),
+    (room) => buildReviewPrompt({ question, answers, includeOwn: !!parts.mine, own, ...synthesisBudget(room, changes) }),
     limit,
     measure,
   );
@@ -2383,7 +2426,11 @@ export const useApp = create<AppState>()(
           persistActive();
         },
 
-        synthesize: (agentId, roundId, sourceIds) => {
+        synthesize: async (agentId, roundId, sourceIds) => {
+          const chatId = get().activeChat;
+          await loadChanges(get, roundId, [agentId, ...sourceIds]);
+          // 읽는 동안 다른 대화로 옮겼으면 보내지 않는다 — 지금 열린 대화에 들어간다.
+          if (get().activeChat !== chatId) return false;
           const s = get();
           const round = s.rounds.find((r) => r.id === roundId);
           const def = findAgent(s.settings.custom, agentId);
@@ -2427,7 +2474,10 @@ export const useApp = create<AppState>()(
           return sent !== false;
         },
 
-        crossReview: (roundId, agentIds) => {
+        crossReview: async (roundId, agentIds) => {
+          const chatId = get().activeChat;
+          await loadChanges(get, roundId, agentIds ?? reviewCandidates(get(), roundId));
+          if (get().activeChat !== chatId) return false; // synthesize 와 같음
           const s = get();
           const round = s.rounds.find((r) => r.id === roundId);
           if (!round) return false;
@@ -3053,7 +3103,17 @@ export const useApp = create<AppState>()(
             ...(last.noHistory ? { history: false } : {}),
             ...(last.fresh ? { fresh: last.fresh } : {}),
           };
-          void get().ask(id, last.prompt, last.roundId, Object.keys(opts).length ? opts : undefined);
+          const send = () => void get().ask(id, last.prompt, last.roundId, Object.keys(opts).length ? opts : undefined);
+          // 세션이 없어져 프롬프트를 다시 만들어야 하면 바꾼 코드의 차이부터 읽는다 (앱을 다시 켰으면 읽어 둔 것이 없다).
+          const def = findAgent(get().settings.custom, id);
+          if (!last.fresh || !def || resumableSession(get(), def) !== null) return send();
+          const { round } = last.fresh;
+          const ids = last.fresh.kind === "review" ? last.fresh.peers : [id, ...last.fresh.sources];
+          const chatId = get().activeChat;
+          void loadChanges(get, round, ids).then(() => {
+            // 그 사이 다른 대화로 옮겼거나 새 질문을 보냈으면 다시 보내지 않는다.
+            if (get().activeChat === chatId && convOf(get().conversations, id).turns.at(-1)?.id === last.id) send();
+          });
         },
 
         setLayout: (layout) => set({ layout }),

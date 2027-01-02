@@ -189,7 +189,7 @@ describe("대화와 설정", () => {
       conversations: { claude: answers("claude"), codex: answers("codex") },
       selected: ["claude", "codex"],
     });
-    expect(st().synthesize("claude", "r2", ["claude", "codex"])).toBe(true);
+    expect(await st().synthesize("claude", "r2", ["claude", "codex"])).toBe(true);
     await settle();
     const sent = bridge.runProcess.mock.calls[0][0].stdin!;
     expect(sent).toContain("버그 원인이 뭐야?");

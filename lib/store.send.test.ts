@@ -192,7 +192,7 @@ describe("업데이트를 받는 동안은 새 질문·설치를 받지 않는�
         codex: { sessionId: null, turns: [done("b", "codex", "B", "r")] },
       },
     });
-    expect(st().synthesize("claude", "r", ["codex"])).toBe(false);
+    expect(await st().synthesize("claude", "r", ["codex"])).toBe(false);
     await st().install("gemini");
     expect(st().installs.gemini).toBeUndefined();
     expect(st().toasts.at(-1)?.text).toContain("업데이트");
@@ -210,7 +210,7 @@ describe("합쳐 정리하기 — 세션이 없고 길이 제한이 있는 에�
         claude: { sessionId: null, turns: [done("b", "claude", "다른 답 ".repeat(500), "r")] },
       },
     });
-    expect(st().synthesize("copilot", "r", ["copilot", "claude"])).toBe(true);
+    expect(await st().synthesize("copilot", "r", ["copilot", "claude"])).toBe(true);
     await settle();
     const args = bridge.runProcess.mock.calls[0][0].args;
     const sent = args[args.length - 1];
@@ -232,7 +232,7 @@ describe("합쳐 정리하기 — 세션이 없고 길이 제한이 있는 에�
         codex: { sessionId: null, turns: [done("b", "codex", "100% ".repeat(1500), "r")] },
       },
     });
-    expect(st().synthesize("copilot", "r", ["claude", "codex"])).toBe(true);
+    expect(await st().synthesize("copilot", "r", ["claude", "codex"])).toBe(true);
     await settle();
     const args = bridge.runProcess.mock.calls[0][0].args;
     expect(promptCost(args[args.length - 1], "windows")).toBeLessThanOrEqual(7000);

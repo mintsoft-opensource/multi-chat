@@ -215,7 +215,7 @@ describe("자동 언어", () => {
 });
 
 describe("영어 화면 (lib 코드)", () => {
-  it("설정에서 언어를 바꾸면 스토어 알림도 영어로 나온다", () => {
+  it("설정에서 언어를 바꾸면 스토어 알림도 영어로 나온다", async () => {
     useApp.setState({
       rounds: [{ id: "r1", seq: 1, prompt: "q", agentIds: ["claude", "codex"], startedAt: 1 }],
       conversations: {},
@@ -225,7 +225,7 @@ describe("영어 화면 (lib 코드)", () => {
     useApp.getState().setLanguage("en");
     expect(getLocale()).toBe("en");
     expect(useApp.getState().settings.language).toBe("en");
-    expect(useApp.getState().synthesize("claude", "r1", ["codex"])).toBe(false);
+    expect(await useApp.getState().synthesize("claude", "r1", ["codex"])).toBe(false);
     expect(useApp.getState().toasts.at(-1)?.text).toBe(en["store.synthNeed"]);
   });
 

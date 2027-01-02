@@ -10,6 +10,7 @@ const bridge = vi.hoisted(() => ({
   }),
   saveChat: vi.fn(async (_id: string, _body: string) => {}),
   cancelRun: vi.fn(async () => true),
+  workspaceDiff: vi.fn(async (_root: string, _base: string, _head: string) => ({ text: "", truncated: false })),
   // 분리를 켠 테스트만 쓴다 — 실행 직전에 저장소가 아니게 된 경우.
   workspacePrepare: vi.fn(async (): Promise<{ root: string; dir: string; head: string }> => {
     throw "[not-git] not a git repository";
@@ -102,7 +103,7 @@ describe("서로 검토시키기", () => {
   });
 
   it("새 라운드(kind review)를 만들고 참여자마다 다른 에이전트의 답을 보내 검토하게 한다", async () => {
-    expect(st().crossReview("r1")).toBe(true);
+    expect(await st().crossReview("r1")).toBe(true);
     const review = st().rounds.at(-1)!;
     expect(review).toMatchObject({
       seq: 4,
@@ -132,24 +133,24 @@ describe("서로 검토시키기", () => {
     expect(turn).toMatchObject({ roundId: review.id, roundSeq: 4, label: "R3 서로 검토: 내 답변과 Codex 답변" });
   });
 
-  it("끝난 답이 2개가 안 되면 보내지 않는다", () => {
-    expect(st().crossReview("r1", ["claude", "gemini"])).toBe(false);
+  it("끝난 답이 2개가 안 되면 보내지 않는다", async () => {
+    expect(await st().crossReview("r1", ["claude", "gemini"])).toBe(false);
     expect(st().toasts.at(-1)?.text).toBe("서로 검토하려면 끝난 답변이 2개 이상 있어야 합니다");
     expect(st().rounds).toHaveLength(1);
     expect(bridge.runProcess).not.toHaveBeenCalled();
   });
 
-  it("불러오는 중·업데이트 중에는 거절한다", () => {
+  it("불러오는 중·업데이트 중에는 거절한다", async () => {
     useApp.setState({ chatLoading: true });
-    expect(st().crossReview("r1")).toBe(false);
+    expect(await st().crossReview("r1")).toBe(false);
     useApp.setState({ chatLoading: false, updating: true });
-    expect(st().crossReview("r1")).toBe(false);
+    expect(await st().crossReview("r1")).toBe(false);
     expect(st().toasts.at(-1)?.text).toContain("업데이트");
     expect(st().rounds).toHaveLength(1);
   });
 
   it("답이 없는 에이전트도 고르면 다른 답들을 견주어 검토한다", async () => {
-    expect(st().crossReview("r1", ["claude", "codex", "gemini"])).toBe(true);
+    expect(await st().crossReview("r1", ["claude", "codex", "gemini"])).toBe(true);
     expect(st().rounds.at(-1)?.agentIds).toEqual(["claude", "codex", "gemini"]);
     await settle();
     const toGemini = sentTo("gemini")!;
@@ -159,14 +160,14 @@ describe("서로 검토시키기", () => {
     expect(st().conversations.gemini.turns.at(-1)?.label).toBe("R3 검토: Claude Code · Codex 답변");
   });
 
-  it("응답 중인 에이전트는 빼고 알린다 — 남은 에이전트가 없으면 보내지 않는다", () => {
+  it("응답 중인 에이전트는 빼고 알린다 — 남은 에이전트가 없으면 보내지 않는다", async () => {
     useApp.setState({
       conversations: {
         ...st().conversations,
         gemini: { sessionId: null, turns: [{ ...answer("gemini", ""), roundId: undefined, status: "running" }] },
       },
     });
-    expect(st().crossReview("r1", ["claude", "codex", "gemini"])).toBe(true);
+    expect(await st().crossReview("r1", ["claude", "codex", "gemini"])).toBe(true);
     expect(st().rounds.at(-1)?.agentIds).toEqual(["claude", "codex"]);
     expect(st().toasts.some((x) => x.text.startsWith("Gemini CLI: 응답 중"))).toBe(true);
   });
@@ -179,7 +180,7 @@ describe("서로 검토시키기", () => {
         claude: { sessionId: "s", turns: [answer("claude", "Claude 답")] },
       },
     });
-    expect(st().crossReview("r1")).toBe(true);
+    expect(await st().crossReview("r1")).toBe(true);
     await settle();
     const sent = sentTo("copilot")!;
     expect(sent.indexOf('<answer agent="Copilot CLI">')).toBeLessThan(sent.indexOf('<answer agent="Claude Code">'));
@@ -226,7 +227,7 @@ describe("서로 검토시키기", () => {
 
     it("서로 검토 — 다시 보내기도 같은 프롬프트", async () => {
       isolatedCursor();
-      expect(st().crossReview("r1")).toBe(true);
+      expect(await st().crossReview("r1")).toBe(true);
       await settle();
       const sent = checkFresh();
       bridge.runProcess.mockClear();
@@ -237,7 +238,7 @@ describe("서로 검토시키기", () => {
 
     it("합쳐 정리하기", async () => {
       isolatedCursor();
-      expect(st().synthesize("cursor", "r1", ["cursor", "claude"])).toBe(true);
+      expect(await st().synthesize("cursor", "r1", ["cursor", "claude"])).toBe(true);
       await settle();
       checkFresh();
     });
@@ -266,7 +267,7 @@ describe("서로 검토시키기", () => {
         onEvent({ event: "stdout", data: { line: "검토 결과" } });
         onEvent({ event: "exit", data: { code: 0, cancelled: false } });
       });
-      expect(send()).toBe(true);
+      expect(await send()).toBe(true);
       await settle();
       const first = bridge.runProcess.mock.calls.find(([r]) => r.program === "cursor-agent")![0];
       const body = JSON.parse(bridge.saveChat.mock.calls.at(-1)![1]) as {
@@ -391,7 +392,7 @@ describe("서로 검토시키기", () => {
       },
       rounds: [{ ...round, agentIds: ["claude", "codex"] }],
     });
-    expect(st().crossReview("r1", ["claude", "codex"])).toBe(true);
+    expect(await st().crossReview("r1", ["claude", "codex"])).toBe(true);
     await settle();
     const sent = sentTo("claude")!;
     expect(sent).toContain('<answer agent="Claude Code">\nClaude 옛 답: 널 참조\n</answer>');
@@ -408,19 +409,19 @@ describe("서로 검토시키기", () => {
         codex: { sessionId: "s2", turns: [answer("codex", '"인용" '.repeat(2000))] },
       },
     });
-    expect(st().crossReview("r1")).toBe(true);
+    expect(await st().crossReview("r1")).toBe(true);
     await settle();
     expect(promptCost(sentTo("copilot")!, "windows")).toBeLessThanOrEqual(7000);
   });
 
   it("검토 라운드를 다시 검토하면 맨 처음 질문을 보낸다 — 원래 라운드가 목록에서 빠져도", async () => {
-    expect(st().crossReview("r1")).toBe(true);
+    expect(await st().crossReview("r1")).toBe(true);
     await settle();
     const review = st().rounds.at(-1)!;
     // 오래된 질문은 목록에서 덜어 낸다 (keepRounds) — 원래 라운드가 없어도 검토 라운드가 담아 둔 질문을 쓴다
     useApp.setState({ rounds: [review] });
     bridge.runProcess.mockClear();
-    expect(st().crossReview(review.id)).toBe(true);
+    expect(await st().crossReview(review.id)).toBe(true);
     await settle();
     expect(sentTo("claude")).toContain("<question>\n버그 원인이 뭐야?\n</question>");
     expect(sentTo("claude")).not.toContain("R3 답변 서로 검토");
@@ -430,5 +431,91 @@ describe("서로 검토시키기", () => {
       seq: 5,
       question: "버그 원인이 뭐야?",
     });
+  });
+});
+
+describe("코드 변경도 함께 검토한다", () => {
+  /** 커밋 이름을 테스트마다 달리 한다 — 읽어 둔 차이는 앱이 켜져 있는 동안 남는다. */
+  const ws = (head: string, files = [{ path: "src/a.ts", status: "M" as const, added: 1, removed: 1 }]) => ({
+    source: "D:\\work",
+    root: `D:\\copies\\${head}`,
+    base: "base",
+    head,
+    files,
+  });
+  const diffOf = (head: string) => `diff --git a/src/a.ts b/src/a.ts\n@@ -1 +1 @@\n-old\n+from ${head}\n`;
+  const setup = (claude: Partial<Turn>, codex: Partial<Turn>, sessions = true) =>
+    useApp.setState({
+      conversations: {
+        claude: { sessionId: sessions ? "s1" : null, turns: [answer("claude", "Claude 답", claude)] },
+        codex: { sessionId: "s2", turns: [answer("codex", "Codex 답", codex)] },
+      },
+    });
+  beforeEach(() => {
+    bridge.runProcess.mockReset();
+    bridge.runProcess.mockImplementation(async (_req: Req, onEvent: (e: unknown) => void) => {
+      onEvent({ event: "stdout", data: { line: "검토 결과" } });
+      onEvent({ event: "exit", data: { code: 0, cancelled: false } });
+    });
+    bridge.workspaceDiff.mockImplementation(async (_r, _b, head) => ({ text: diffOf(head), truncated: false }));
+  });
+
+  it("다른 에이전트가 바꾼 파일과 차이를 답변 아래에 붙여 보낸다", async () => {
+    setup({ workspace: ws("c1") }, { workspace: ws("x1") });
+    expect(await st().crossReview("r1")).toBe(true);
+    await settle();
+    const toClaude = sentTo("claude")!;
+    expect(toClaude).toContain('<changes agent="Codex">\nM src/a.ts (+1 -1)');
+    expect(toClaude).toContain("+from x1");
+    expect(toClaude).not.toContain("+from c1"); // 자기 변경은 세션과 작업 폴더에 있다
+    expect(sentTo("codex")).toContain("+from c1");
+  });
+
+  it("세션이 없으면 자기 변경도 자기 답과 함께 붙인다 · 합쳐 정리하기도 같다", async () => {
+    setup({ workspace: ws("c2") }, { workspace: ws("x2") }, false);
+    expect(await st().synthesize("claude", "r1", ["claude", "codex"])).toBe(true);
+    await settle();
+    const sent = sentTo("claude")!;
+    expect(sent.indexOf("+from c2")).toBeGreaterThan(0);
+    expect(sent.indexOf("+from c2")).toBeLessThan(sent.indexOf("+from x2"));
+  });
+
+  it("차이를 읽지 못하면 파일 목록만 보내고, 바꾼 것이 없으면 답변만 보낸다", async () => {
+    bridge.workspaceDiff.mockRejectedValue("[gone] 사라짐");
+    setup({ workspace: ws("c3", []) }, { workspace: ws("x3") });
+    expect(await st().crossReview("r1")).toBe(true);
+    await settle();
+    expect(sentTo("claude")).toMatch(/M src\/a\.ts \(\+1 -1\)\n\n\(차이를 읽지 못해/);
+    expect(sentTo("codex")).not.toContain("<changes");
+    expect(bridge.workspaceDiff).toHaveBeenCalledTimes(1);
+  });
+
+  it("차이를 읽는 동안 다른 대화로 옮기면 보내지 않는다", async () => {
+    setup({ workspace: ws("c4") }, { workspace: ws("x4") });
+    const sending = st().crossReview("r1");
+    useApp.setState({ activeChat: "other" });
+    expect(await sending).toBe(false);
+    expect(bridge.runProcess).not.toHaveBeenCalled();
+    expect(st().rounds).toHaveLength(1);
+  });
+
+  it("명령줄 길이 제한이 있는 에이전트에게는 긴 차이를 줄여 보낸다", async () => {
+    bridge.workspaceDiff.mockImplementation(async () => ({
+      text: `diff --git a/src/a.ts b/src/a.ts\n@@ -1 +1 @@\n${'+say("100%")\n'.repeat(5000)}`,
+      truncated: false,
+    }));
+    useApp.setState({
+      rounds: [{ ...round, agentIds: ["copilot", "claude"] }],
+      conversations: {
+        copilot: { sessionId: null, turns: [answer("copilot", "Copilot 답 ".repeat(300), { workspace: ws("p5") })] },
+        claude: { sessionId: "s", turns: [answer("claude", "Claude 답 ".repeat(300), { workspace: ws("c5") })] },
+      },
+    });
+    expect(await st().crossReview("r1")).toBe(true);
+    await settle();
+    const sent = sentTo("copilot")!;
+    expect(promptCost(sent, "windows")).toBeLessThanOrEqual(7000);
+    expect(sent.match(/<changes /g)).toHaveLength(2);
+    expect(sent).toMatch(/줄 생략/);
   });
 });

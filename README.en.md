@@ -37,7 +37,7 @@ To have agents change code as in the video, switch the permission to **Allow edi
 - **Ask all, or one** — send a question to the agents you pick, or follow up with just one. The CLI's own session is resumed where supported; otherwise earlier messages are included.
 - **Diff and best answer** — see only where two answers differ, and mark the one you prefer.
 - **Merge** — ask one agent to point out where the answers disagree and write a single final answer.
-- **Cross-review** — agents read each other's answers, point out what is wrong or missing, and write a corrected answer.
+- **Cross-review** — agents read each other's answers, point out what is wrong or missing, and write a corrected answer. With separate work folders, they also read each other's code diffs and say whose changes to apply (Merge does this too).
 
 ### Choose code changes
 

@@ -124,7 +124,7 @@ describe("합쳐 정리하기", () => {
   it("고른 에이전트에게 질문과 다른 답변들을 보내고, 질문 자리에는 짧은 표시말을 남긴다", async () => {
     const round = await askAll();
     bridge.runProcess.mockClear();
-    expect(st().synthesize("claude", round.id, ["claude", "codex", "qwen"])).toBe(true);
+    expect(await st().synthesize("claude", round.id, ["claude", "codex", "qwen"])).toBe(true);
     await settle();
 
     expect(bridge.runProcess).toHaveBeenCalledTimes(1);
@@ -156,7 +156,7 @@ describe("합쳐 정리하기", () => {
     useApp.setState({ selected: ["codex", "qwen"] });
     const round = await askAll();
     bridge.runProcess.mockClear();
-    expect(st().synthesize("claude", round.id, ["codex", "qwen"])).toBe(true);
+    expect(await st().synthesize("claude", round.id, ["codex", "qwen"])).toBe(true);
     await settle();
     const sent = bridge.runProcess.mock.calls[0][0].stdin!;
     expect(sent).not.toMatch(/당신이 한 답변/);
@@ -167,8 +167,8 @@ describe("합쳐 정리하기", () => {
     useApp.setState({ selected: ["claude"] });
     const round = await askAll();
     bridge.runProcess.mockClear();
-    expect(st().synthesize("claude", round.id, ["claude"])).toBe(false);
-    expect(st().synthesize("codex", round.id, ["claude"])).toBe(false); // 다른 답변 1개뿐
+    expect(await st().synthesize("claude", round.id, ["claude"])).toBe(false);
+    expect(await st().synthesize("codex", round.id, ["claude"])).toBe(false); // 다른 답변 1개뿐
     expect(bridge.runProcess).not.toHaveBeenCalled();
     expect(st().toasts.at(-1)?.text).toContain("2개 이상");
   });
@@ -183,7 +183,7 @@ describe("합쳐 정리하기", () => {
     const round = await askAll();
     expect(st().conversations.qwen.turns[0].status).toBe("error");
     bridge.runProcess.mockClear();
-    expect(st().synthesize("claude", round.id, ["codex", "qwen"])).toBe(true);
+    expect(await st().synthesize("claude", round.id, ["codex", "qwen"])).toBe(true);
     await settle();
     const sent = bridge.runProcess.mock.calls[0][0].stdin!;
     expect(sent).toContain('agent="Codex"');
@@ -196,7 +196,7 @@ describe("합쳐 정리하기", () => {
     void st().ask("claude", "이어서");
     await settle();
     bridge.runProcess.mockClear();
-    expect(st().synthesize("claude", round.id, ["codex", "qwen"])).toBe(false);
+    expect(await st().synthesize("claude", round.id, ["codex", "qwen"])).toBe(false);
     expect(bridge.runProcess).not.toHaveBeenCalled();
     expect(st().toasts.at(-1)?.text).toContain("응답 중");
   });
@@ -206,7 +206,7 @@ describe("합쳐 정리하기", () => {
     bridge.runProcess.mockImplementationOnce(async (_req, onEvent) => {
       onEvent({ event: "exit", data: { code: 1, cancelled: false } });
     });
-    st().synthesize("claude", round.id, ["codex", "qwen"]);
+    await st().synthesize("claude", round.id, ["codex", "qwen"]);
     await settle();
     expect(st().conversations.claude.turns.at(-1)?.status).toBe("error");
     st().retry("claude");
